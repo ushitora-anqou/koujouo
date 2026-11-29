@@ -44,6 +44,9 @@ a log, an error or the status.
 ## Getting Started
 
 ### Prerequisites
+- Docker, [Kind](https://kind.sigs.k8s.io/), `kubectl` and `helm` for the
+  [quick start](#quick-start-on-kind); the dev shell below provides the last
+  three
 - [Nix](https://nixos.org/) with flake support — provides Go, kubectl, and all
   the other development tools via `nix develop`
 - docker version 17.03+ (to load and push images)
@@ -53,6 +56,236 @@ a log, an error or the status.
   writable for it.
 - The agent Pod needs outbound access to `factorio.com` to download the game
   (about 61 MB per version).
+
+### Quick start on Kind
+
+This walkthrough goes from an empty machine to a running Factorio server that
+your local Factorio client can join: a Kind cluster, the operator installed
+with the Helm chart, one `FactorioServer`, and a NodePort Service that carries
+the game traffic to your host.
+
+Everything runs on one machine and is meant for trying the operator out; see
+[To Deploy on the cluster](#to-deploy-on-the-cluster) for a real cluster.
+
+**1. Enter the dev shell.** It provides `kind`, `kubectl`, `helm` and the
+Kubernetes tools the image build needs:
+
+```sh
+nix develop
+```
+
+**2. Create a Kind cluster that publishes UDP 30000.**
+
+Kind runs the "nodes" in Docker containers, and a NodePort is only opened
+inside the container network. To reach the game on `localhost`, the cluster has
+to be created with a port mapping; it cannot be added afterwards.
+
+```sh
+cat > /tmp/koujouo-kind.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30000
+        hostPort: 30000
+        protocol: UDP
+EOF
+
+kind create cluster --name koujouo --config /tmp/koujouo-kind.yaml
+```
+
+Everything below is applied to this cluster, because `kind create cluster`
+points `kubectl` at it. The cluster name (`koujouo`) is only there to delete it
+in step 9.
+
+**3. Build the image and load it into the cluster.**
+
+The agent ships in the manager image, so one image serves both. Kind cannot
+pull an image that exists only in your local Docker daemon: build it, load it
+into the cluster, and give it a name the chart can refer to. The flake only
+sees git-tracked files, so `git add` your changes first. `make docker-build`
+builds `.#dockerImage` with Nix, loads the archive into Docker and re-tags it;
+it writes the Nix output to `result`, which git ignores.
+
+```sh
+export IMG=example.com/koujouo:dev
+
+make docker-build IMG=${IMG}
+kind load docker-image ${IMG} --name koujouo
+```
+
+**4. Install the operator.**
+
+```sh
+helm upgrade --install koujouo charts/koujouo -n koujouo-system --create-namespace \
+  --set image.repository=example.com/koujouo --set image.tag=dev
+```
+
+`image.pullPolicy` defaults to `IfNotPresent`, so the kubelet uses the image you
+loaded instead of trying to pull it from `example.com`. The two `--set` values
+are the repository and the tag of `${IMG}`, split at the colon. The chart
+installs the CRD, the RBAC, the configuration ConfigMap and the manager
+Deployment, and passes its image to the agent Pods (config key
+`controllerImage`). Check that the manager came up:
+
+```sh
+kubectl -n koujouo-system rollout status deployment/koujouo-controller-manager
+```
+
+**5. Create the objects a `FactorioServer` refers to.**
+
+The only object a `FactorioServer` needs is a PersistentVolumeClaim for the
+saves; Kind's default StorageClass (`standard`, local-path) binds it. A Secret
+is optional (`spec.notification`, `spec.backup`, `spec.downloadCredentials`),
+and so is a ConfigMap: without `spec.gameConfig` the agent writes a minimal
+`config.ini` of its own.
+
+```sh
+kubectl create namespace koujouo
+
+kubectl apply -n koujouo -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: factorio-saves
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+```
+
+**6. Create the `FactorioServer`.**
+
+The two required fields are the game version and the PVC; everything else is
+optional:
+
+```sh
+kubectl apply -n koujouo -f - <<'EOF'
+apiVersion: koujouo.anqou.net/v1
+kind: FactorioServer
+metadata:
+  name: factorio
+spec:
+  gameVersion: "2.1.25"
+  savePersistentVolumeClaimName: factorio-saves
+EOF
+```
+
+To change the game settings afterwards, add a ConfigMap with a `config.ini` and
+point `spec.gameConfig` at it; no restart of the operator is involved, the next
+30-second poll delivers the file:
+
+```yaml
+data:
+  config.ini: |
+    [path]
+    read-data=__PATH__executable__/../../data
+    write-data=/var/lib/koujouo
+
+    [other]
+    autosave-interval=5
+    autosave-slots=3
+```
+
+The agent rewrites the `write-data` key of the `[path]` section to the save
+directory (`config.saveDir`, `/var/lib/koujouo`) before the game starts, so the
+autosaves always land on the PVC whatever the file says.
+`read-data=__PATH__executable__/../../data` stays the placeholder the game
+expands next to its binary.
+
+The agent downloads Factorio 2.1.25 (about 61 MB) on the ephemeral volume,
+creates a save on the PVC and starts the game. Watch it happen:
+
+```sh
+kubectl -n koujouo get factorioserver -w
+```
+
+The `STATUS` column walks through `Pending`, `Downloading` and `Running`:
+
+```console
+NAME       STATUS      VERSION   PLAYERS   AGE
+factorio   Running     2.1.25    0         2m
+```
+
+`kubectl -n koujouo logs factorio-0 -c agent -f` shows the download, the save
+creation and the game log. If the status stays on `Pending`, the Pod is
+probably still pulling the image; `kubectl -n koujouo describe pod factorio-0`
+says why.
+
+**7. Expose the game with a Service.**
+
+The operator creates no Service: a `FactorioServer` is a StatefulSet of agent
+Pods, and reaching the game is left to a Service you manage. A NodePort
+Service on port 30000, the port the Kind cluster publishes on your host,
+completes the path:
+
+```sh
+kubectl apply -n koujouo -f - <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: factorio
+spec:
+  type: NodePort
+  selector:
+    koujouo.anqou.net/factorioserver: factorio
+  ports:
+    - name: game
+      protocol: UDP
+      port: 34197
+      nodePort: 30000
+EOF
+```
+
+The selector is the label the controller puts on every object of a
+`FactorioServer`, with the name of the server as its value. Check that the
+Service found the Pod:
+
+```sh
+kubectl -n koujouo get endpointslice -l kubernetes.io/service-name=factorio
+```
+
+`ENDPOINTS` lists the Pod IP and `34197`; an empty list means the selector does
+not match (the Pod is not running, or the label value is not the server name).
+
+**8. Join from the Factorio client.**
+
+Start Factorio, choose *Multiplayer* → *Connect to address*, and enter:
+
+```
+localhost:30000
+```
+
+The game port is UDP, so `lsof -i :30000` is the wrong check: Docker publishes
+a UDP mapping with its userland proxy or with a DNAT rule rather than a socket
+that `lsof` lists for the container. Test the path with the game itself, or
+work down the chain when the client cannot connect:
+
+1. `kubectl -n koujouo get factorioserver factorio` reports `Running`.
+2. `kubectl -n koujouo get endpointslice -l kubernetes.io/service-name=factorio`
+   lists the Pod IP under `ENDPOINTS`.
+3. `kubectl -n koujouo logs factorio-0 -c agent` holds `Started Factorio`.
+4. `docker port koujouo-control-plane` shows `30000/udp -> 0.0.0.0:30000`.
+
+A firewall on the host, or Docker Desktop on macOS and Windows, can still block
+the host port; on Linux, `ss -lunp | grep 30000` shows the proxy socket Docker
+opened when it runs one.
+
+**9. Tear it down.**
+
+```sh
+helm uninstall koujouo -n koujouo-system
+kubectl delete crd factorioservers.koujouo.anqou.net
+kind delete cluster --name koujouo
+```
+
+The CRD carries `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it
+behind and the last command deletes it explicitly. Deleting the Kind cluster
+discards the PVC and the save with it; on a real cluster the PVC outlives the
+`FactorioServer` on purpose.
 
 ### To Deploy on the cluster
 **Build and push your image to the location specified by `IMG`:**
