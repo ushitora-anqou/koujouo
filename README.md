@@ -593,7 +593,8 @@ nix develop
 | `make test-e2e` | End-to-end tests on a dedicated Kind cluster with the real Factorio binary |
 
 Every push to `master` and every pull request runs the `CI` workflow
-([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), which is `go mod tidy`,
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) on both architectures the
+image supports (`linux/amd64` and `linux/arm64`), which is `go mod tidy`,
 `make all` and `make check-uncomitted`. `make all` regenerates the code and the
 chart, lints them and runs the unit and envtest tests, so run it before you push.
 `make test` begins with a gitleaks scan of the git history, so the workflow

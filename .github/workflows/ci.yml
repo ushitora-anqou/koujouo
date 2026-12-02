@@ -1,6 +1,8 @@
-# Continuous integration: one job that runs the gate a commit has to pass
-# locally, `make all`, and then checks that regenerating the code and the chart
-# leaves nothing uncommitted, `make check-uncomitted`. `make all` holds no e2e
+# Continuous integration: the gate a commit has to pass locally, `make all`,
+# followed by a check that regenerating the code and the chart leaves nothing
+# uncommitted, `make check-uncomitted`. The job runs on both architectures the
+# image supports: amd64 on ubuntu-latest and arm64 on ubuntu-26.04-arm, the
+# native runner the release builds the arm64 image on. `make all` holds no e2e
 # suite: the Kind suite has a workflow of its own (e2e.yml). The release
 # workflow (release.yml) is separate too: it builds and publishes the image.
 name: CI
@@ -18,11 +20,20 @@ permissions:
 
 jobs:
   ci:
-    name: Run on Ubuntu
-    runs-on: ubuntu-latest
+    # NOTE: do NOT use matrix.include for the platform -> runner mapping. An
+    # include entry makes GitHub Actions spawn an extra job when its platform
+    # value is not in the matrix; runs-on accepts expressions, so use a ternary.
+    name: Run on ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      # One architecture failing must not cancel the other: both report.
+      fail-fast: false
+      matrix:
+        platform: ["linux/amd64", "linux/arm64"]
     # `make all` regenerates the code and the chart, lints and runs the unit and
-    # envtest suites; the envtest binaries download on demand. Minutes, not the
-    # tens of an e2e run: 30 is generous.
+    # envtest suites; the envtest binaries download on demand (linux-arm64 is
+    # published alongside linux-amd64). Minutes, not the tens of an e2e run: 30
+    # is generous.
     timeout-minutes: 30
     steps:
       - name: Clone the code
