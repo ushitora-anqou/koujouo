@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -36,20 +37,51 @@ import (
 // Download layout under the cache directory. The archive of one version
 // is extracted to cacheDir/factorio-<version> with the leading
 // "factorio/" component of the entries stripped, so the game binary
-// sits at factorio-<version>/bin/x64/factorio.
+// sits at factorio-<version>/<binary> of the layout.
 const (
 	downloadBaseURL   = "https://factorio.com/get-download/"
 	downloadUserAgent = "koujouo-agent/0.0.1"
 	tarRootComponent  = "factorio"
-	binaryRelativeDir = "bin/x64/factorio"
 	archiveName       = "factorio.tar.xz"
 )
 
-// downloadURL builds the URL of the headless linux64 build of version.
+// gameLayout is the headless build of Factorio for one architecture: the
+// path segment of its download endpoint and the game binary below the
+// extraction directory.
+type gameLayout struct {
+	download string
+	binary   string
+}
+
+// errUnsupportedArch marks an architecture Factorio publishes no
+// headless build for.
+var errUnsupportedArch = errors.New("no headless Factorio build for this architecture")
+
+// gameLayoutFor returns the headless build Factorio publishes for arch.
+// The agent runs the game in its own process tree, so the game must
+// match the architecture of the agent.
+func gameLayoutFor(arch string) (gameLayout, error) {
+	switch arch {
+	case "amd64":
+		return gameLayout{download: "linux64", binary: "bin/x64/factorio"}, nil
+	case "arm64":
+		return gameLayout{download: "linux-arm64", binary: "bin/arm64/factorio"}, nil
+	default:
+		return gameLayout{}, fmt.Errorf("%w: %s", errUnsupportedArch, arch)
+	}
+}
+
+// currentGameLayout returns the headless build for the architecture of
+// the agent.
+func currentGameLayout() (gameLayout, error) {
+	return gameLayoutFor(runtime.GOARCH)
+}
+
+// downloadURL builds the URL of the headless build of version.
 // Username and token are attached as query parameters when set, which
 // experimental and older builds require.
-func downloadURL(version, username, token string) string {
-	endpoint := downloadBaseURL + url.PathEscape(version) + "/headless/linux64"
+func downloadURL(layout gameLayout, version, username, token string) string {
+	endpoint := downloadBaseURL + url.PathEscape(version) + "/headless/" + layout.download
 
 	if username == "" && token == "" {
 		return endpoint
@@ -63,9 +95,10 @@ func downloadURL(version, username, token string) string {
 }
 
 // gameBinaryPath returns the expected path of the game binary of
-// version under cacheDir.
-func gameBinaryPath(cacheDir, version string) string {
-	return filepath.Join(gameDir(cacheDir, version), filepath.FromSlash(binaryRelativeDir))
+// version under cacheDir, for the layout of the architecture of the
+// agent.
+func gameBinaryPath(layout gameLayout, cacheDir, version string) string {
+	return filepath.Join(gameDir(cacheDir, version), filepath.FromSlash(layout.binary))
 }
 
 // gameDir returns the extraction directory of version under cacheDir.
@@ -83,7 +116,12 @@ func ensureBinary(
 	client *http.Client,
 	cacheDir, version, username, token string,
 ) (string, error) {
-	binary := gameBinaryPath(cacheDir, version)
+	layout, err := currentGameLayout()
+	if err != nil {
+		return "", err
+	}
+
+	binary := gameBinaryPath(layout, cacheDir, version)
 
 	_, statErr := os.Stat(binary)
 	if statErr == nil {
@@ -94,12 +132,12 @@ func ensureBinary(
 		return "", fmt.Errorf("could not stat the game binary %s: %w", binary, statErr)
 	}
 
-	err := fetchAndExtract(ctx, log, client, cacheDir, version, username, token)
+	err = fetchAndExtract(ctx, log, client, layout, cacheDir, version, username, token)
 	if err != nil {
 		return "", err
 	}
 
-	log.Info("Extracted the game archive", "version", version, "binary", binary)
+	log.Info("Extracted the game archive", "version", version, "binary", binary, "build", layout.download)
 
 	return binary, nil
 }
@@ -110,6 +148,7 @@ func fetchAndExtract(
 	ctx context.Context,
 	log logr.Logger,
 	client *http.Client,
+	layout gameLayout,
 	cacheDir, version, username, token string,
 ) error {
 	temporary := filepath.Join(cacheDir, ".download-"+version+".tmp")
@@ -133,7 +172,7 @@ func fetchAndExtract(
 
 	archive := filepath.Join(temporary, archiveName)
 
-	err = downloadArchive(ctx, client, downloadURL(version, username, token), archive)
+	err = downloadArchive(ctx, client, downloadURL(layout, version, username, token), archive)
 	if err != nil {
 		return err
 	}

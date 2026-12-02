@@ -39,8 +39,23 @@ concurrency:
 
 jobs:
   e2e:
-    name: Run on Ubuntu
-    runs-on: ubuntu-latest
+    # NOTE: do NOT use matrix.include for the platform -> runner mapping. An
+    # include entry makes GitHub Actions spawn an extra job when its platform
+    # value is not in the matrix; runs-on accepts expressions, so use a ternary.
+    name: Run on ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    # One suite per ref and architecture: a new commit of a pull request cancels
+    # the run of the previous one, whose cluster the next run would replace
+    # anyway. The architecture is part of the group, so the two jobs of a run do
+    # not cancel each other (a workflow-level concurrency cannot name matrix).
+    concurrency:
+      group: e2e-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      # One architecture failing must not cancel the other: both report.
+      fail-fast: false
+      matrix:
+        platform: ["linux/amd64", "linux/arm64"]
     # `E2E_TIMEOUT` is 60m (the budget of the suite itself); the image builds,
     # the cluster and the teardown around it need the remaining half hour.
     timeout-minutes: 90
@@ -108,7 +123,9 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-log
+          # The two matrix jobs of a run would otherwise write the same
+          # artifact name, which the second one rejects.
+          name: e2e-log-${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
           path: e2e.log
           retention-days: 7
           if-no-files-found: warn

@@ -17,6 +17,7 @@ limitations under the License.
 package agent //nolint:testpackage // White-box tests exercise the agent internals.
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -26,6 +27,12 @@ const (
 	testBinary        = "/opt/koujouo/factorio-2.1.24/bin/x64/factorio"
 	testWhitelistPath = "/var/lib/koujouo/server-whitelist.json"
 	testRconBind      = "127.0.0.1:55555"
+
+	// The architectures and their builds of the game layout tests.
+	testArchAMD64  = "amd64"
+	testArchARM64  = "arm64"
+	testBuildAMD64 = "linux64"
+	testBuildARM64 = "linux-arm64"
 )
 
 // baseStartParams returns the run parameters the cases mutate.
@@ -102,14 +109,86 @@ func TestFactorioArgsCreate(t *testing.T) {
 	}
 }
 
-// TestGameBinaryPath verifies the binary path layout of a version.
+// TestGameBinaryPath verifies the binary path layout of a version, per
+// architecture.
 func TestGameBinaryPath(t *testing.T) {
 	t.Parallel()
 
-	got := gameBinaryPath("/opt/koujouo", testGameVersion)
+	tests := []struct {
+		name   string
+		layout gameLayout
+		want   string
+	}{
+		{
+			name:   testArchAMD64,
+			layout: mustGameLayout(t, testArchAMD64),
+			want:   "/opt/koujouo/factorio-2.1.24/bin/x64/factorio",
+		},
+		{
+			name:   testArchARM64,
+			layout: mustGameLayout(t, testArchARM64),
+			want:   "/opt/koujouo/factorio-2.1.24/bin/arm64/factorio",
+		},
+	}
 
-	want := "/opt/koujouo/factorio-2.1.24/bin/x64/factorio"
-	if got != want {
-		t.Errorf("gameBinaryPath() = %q, want %q", got, want)
+	for _, test := range tests {
+		got := gameBinaryPath(test.layout, "/opt/koujouo", testGameVersion)
+		if got != test.want {
+			t.Errorf("%s: gameBinaryPath() = %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+// mustGameLayout returns the layout of arch or stops the test.
+func mustGameLayout(t *testing.T, arch string) gameLayout {
+	t.Helper()
+
+	layout, err := gameLayoutFor(arch)
+	if err != nil {
+		t.Fatalf("gameLayoutFor(%q) error = %v", arch, err)
+	}
+
+	return layout
+}
+
+// TestGameLayouts verifies that every supported architecture names the
+// headless build and the binary path Factorio publishes for it, and that
+// an unsupported architecture is an error.
+func TestGameLayouts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		arch     string
+		download string
+		binary   string
+	}{
+		{arch: testArchAMD64, download: testBuildAMD64, binary: "bin/x64/factorio"},
+		{arch: testArchARM64, download: testBuildARM64, binary: "bin/arm64/factorio"},
+	}
+
+	for _, test := range tests {
+		layout := mustGameLayout(t, test.arch)
+
+		if layout.download != test.download {
+			t.Errorf("gameLayoutFor(%q).download = %q, want %q", test.arch, layout.download, test.download)
+		}
+
+		if layout.binary != test.binary {
+			t.Errorf("gameLayoutFor(%q).binary = %q, want %q", test.arch, layout.binary, test.binary)
+		}
+	}
+
+	_, err := gameLayoutFor("riscv64")
+	if !errors.Is(err, errUnsupportedArch) {
+		t.Errorf("gameLayoutFor(\"riscv64\") error = %v, want errUnsupportedArch", err)
+	}
+
+	layout, err := currentGameLayout()
+	if err != nil {
+		t.Fatalf("currentGameLayout() error = %v", err)
+	}
+
+	if !slices.Contains([]string{"linux64", "linux-arm64"}, layout.download) {
+		t.Errorf("currentGameLayout() = %+v, want the build of a supported architecture", layout)
 	}
 }
