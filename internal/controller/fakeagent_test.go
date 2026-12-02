@@ -60,6 +60,7 @@ type recordedConfig struct {
 	backupBucket          string
 	backupAccessKeyID     string
 	backupSecretAccessKey string
+	backupRetentionCount  int32
 	downloadUsername      string
 	downloadToken         string
 }
@@ -281,6 +282,8 @@ func readBackupSettings(config rpcapi.Config, recorded *recordedConfig) error {
 	if err != nil {
 		return fmt.Errorf("could not read the backup secret access key: %w", err)
 	}
+
+	recorded.backupRetentionCount = backup.RetentionCount()
 
 	return nil
 }

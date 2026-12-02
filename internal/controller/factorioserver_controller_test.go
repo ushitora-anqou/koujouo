@@ -395,6 +395,7 @@ var _ = Describe("FactorioServer Controller", func() {
 			Expect(sent.backupBucket).To(Equal("test-bucket"))
 			Expect(sent.backupAccessKeyID).To(Equal("test-access-key-id"))
 			Expect(sent.backupSecretAccessKey).To(Equal("test-secret-access-key"))
+			Expect(sent.backupRetentionCount).To(Equal(int32(7)))
 			Expect(sent.downloadUsername).To(Equal("test-username"))
 			Expect(sent.downloadToken).To(Equal("test-token"))
 
@@ -1633,6 +1634,7 @@ func fullServerSpec(name string) koujouoanqounetv1.FactorioServerSpec {
 					Key:                  "s3SecretAccessKey",
 				},
 			},
+			RetentionCount: new(int32(7)),
 		},
 		DownloadCredentials: &koujouoanqounetv1.DownloadCredentialsSpec{
 			Username: &corev1.SecretKeySelector{

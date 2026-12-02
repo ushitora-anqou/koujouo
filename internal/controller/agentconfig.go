@@ -74,6 +74,7 @@ type backupSettings struct {
 	bucket          string
 	accessKeyID     string
 	secretAccessKey string
+	retentionCount  int32
 }
 
 // agentConfig is the full desired state of one agent, assembled from the
@@ -116,6 +117,7 @@ type hashableBackup struct {
 	Bucket          string `json:"bucket"`
 	AccessKeyID     string `json:"accessKeyId"`
 	SecretAccessKey string `json:"secretAccessKey"`
+	RetentionCount  int32  `json:"retentionCount"`
 }
 
 // configHash returns the hash of the resolved configuration, which the
@@ -143,6 +145,7 @@ func (c *agentConfig) configHash() (string, error) {
 			Bucket:          c.backup.bucket,
 			AccessKeyID:     c.backup.accessKeyID,
 			SecretAccessKey: c.backup.secretAccessKey,
+			RetentionCount:  c.backup.retentionCount,
 		}
 	}
 
@@ -362,6 +365,8 @@ func writeBackupSettings(out rpcapi.Config, backup *backupSettings) error {
 		return fmt.Errorf("could not set the backup secret access key: %w", err)
 	}
 
+	dst.SetRetentionCount(backup.retentionCount)
+
 	return nil
 }
 
@@ -563,6 +568,11 @@ func (r *FactorioServerReconciler) appendBackup(
 		bucket:          backup.Bucket,
 		accessKeyID:     accessKeyID,
 		secretAccessKey: secretAccessKey,
+		retentionCount:  0,
+	}
+
+	if backup.RetentionCount != nil {
+		config.backup.retentionCount = *backup.RetentionCount
 	}
 
 	return nil

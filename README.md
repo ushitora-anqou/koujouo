@@ -25,7 +25,8 @@ The agent:
 - stops the game gracefully: it warns the players over RCON, waits up to
   `spec.leaveTimeoutSeconds` for them to leave, then sends SIGINT so Factorio
   writes the save file,
-- uploads the save file to S3-compatible storage,
+- uploads the save file to S3-compatible storage and deletes the backups beyond
+  `spec.backup.retentionCount` when it is set,
 - replaces its own binary with `execve(2)` when the controller ships a newer one,
   without stopping the game.
 
@@ -347,6 +348,16 @@ kubectl apply -n <namespace> -f examples/factorioserver.yaml
 starts a default server. The `write-data` path of the delivered `config.ini` is
 rewritten to the save directory either way (config key `saveDir`,
 `/var/lib/koujouo` by default), so the autosaves land on the save volume.
+
+`spec.backup.retentionCount` bounds the backups in the bucket: after each
+successful upload the agent deletes the ones older than the newest
+`retentionCount` objects below the `factorio-map-` prefix. Unset keeps every
+backup, as it did before the field existed; the retention also needs
+`s3:ListBucket` and `s3:DeleteObject` in addition to `s3:PutObject`, because the
+previous upload only put objects. Use a bucket of the server's own: the prefix
+is not namespaced, so another writer below it would have its objects deleted
+when they are older than the retained backups. A failed delete is logged and
+retried by the next upload; it never fails the upload itself.
 
 Editing a referenced ConfigMap or Secret takes effect without touching the
 `FactorioServer`: every 30-second poll resolves the references, hashes the

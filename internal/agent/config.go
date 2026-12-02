@@ -69,6 +69,10 @@ type BackupSettings struct {
 	Bucket          string `json:"bucket"`
 	AccessKeyID     string `json:"accessKeyId"`
 	SecretAccessKey string `json:"secretAccessKey"`
+
+	// RetentionCount is how many of the newest backups stay in the
+	// bucket. Zero keeps every backup.
+	RetentionCount int32 `json:"retentionCount,omitempty"`
 }
 
 // persistedState is the JSON layout of the state file.

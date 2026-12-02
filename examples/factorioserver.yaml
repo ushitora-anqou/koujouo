@@ -26,6 +26,10 @@ spec:
   backup:
     endpointURL: https://s3.us-west-00.backblazeb2.com
     bucket: example-bucket
+    # How many of the newest backups stay in the bucket; older ones are
+    # deleted after each upload. Unset keeps every backup. The retention
+    # needs s3:ListBucket and s3:DeleteObject on the bucket.
+    # retentionCount: 24
     credentials:
       accessKeyId:
         name: factorioserver-sample-secrets
