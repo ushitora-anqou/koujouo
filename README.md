@@ -605,10 +605,14 @@ in your working tree.
 
 The e2e tests have a workflow of their own
 ([`.github/workflows/e2e.yml`](.github/workflows/e2e.yml)): `make test-e2e` on
-every pull request, on every push to `master`, nightly and on demand. They post
-nothing to Discord unless `DISCORD_WEBHOOK_URL` is set; the workflow passes the
-repository secret of that name when you configure one. Run them only against a
-throwaway Kind cluster: they create and delete the cluster `koujouo-test-e2e`.
+every pull request, on every push to `master`, nightly and on demand, on both
+architectures (`linux/amd64` and `linux/arm64`, each on a native runner). The
+Kind node image and the busybox/curl Pods are multi-arch, and the agent
+downloads the headless Factorio build of its own architecture, so the same suite
+runs on both. They post nothing to Discord unless `DISCORD_WEBHOOK_URL` is set;
+the workflow passes the repository secret of that name when you configure one.
+Run them only against a throwaway Kind cluster: they create and delete the
+cluster `koujouo-test-e2e`.
 
 The Nix flake only sees git-tracked files. Run `git add` on your changes
 before `nix build .#manager` or `make docker-build`. The Go binaries are
