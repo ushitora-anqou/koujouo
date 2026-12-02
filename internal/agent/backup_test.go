@@ -18,12 +18,15 @@ package agent //nolint:testpackage // White-box tests exercise the agent interna
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -487,6 +490,31 @@ func TestLatestSave(t *testing.T) {
 	}
 }
 
+// TestIsBackupKey verifies the object key layout the prune may delete:
+// only the agent's own fixed-width keys match.
+func TestIsBackupKey(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		key  string
+		want bool
+	}{
+		{key: "factorio-map-20261123-131000.zip", want: true},
+		{key: "factorio-map-20261123-131000.tmp.zip", want: false},
+		{key: "factorio-map-not-a-date.zip", want: false},
+		{key: "factorio-map-20261123-131000.tar", want: false},
+		{key: "factorio-save-20261123-131000.zip", want: false},
+		{key: "20261123-131000.zip", want: false},
+		{key: "", want: false},
+	}
+
+	for _, test := range tests {
+		if got := isBackupKey(test.key); got != test.want {
+			t.Errorf("isBackupKey(%q) = %v, want %v", test.key, got, test.want)
+		}
+	}
+}
+
 // TestAgentBacksUpTheNewestSave verifies the upload schedule of the
 // design: one upload when the game starts and one after the graceful
 // stop, both carrying the newest save file.
@@ -531,5 +559,456 @@ func TestAgentBacksUpTheNewestSave(t *testing.T) {
 		if upload.body != testSaveContent {
 			t.Errorf("upload body = %q, want the newest save %q", upload.body, testSaveContent)
 		}
+	}
+}
+
+// backupStore is an in-memory S3 endpoint with the operations the backup
+// uses: PutObject, ListObjectsV2 and DeleteObjects.
+type backupStore struct {
+	mutex    sync.Mutex
+	objects  map[string]string
+	uploads  int
+	deletes  int
+	pageSize int
+
+	// failDelete answers every DeleteObjects request with an
+	// AccessDenied, like a credential without s3:DeleteObject.
+	failDelete bool
+}
+
+// newBackupStoreServer serves store as an S3 endpoint.
+func newBackupStoreServer(t *testing.T, store *backupStore) *httptest.Server {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodPut:
+			store.put(t, request)
+		case http.MethodGet:
+			store.list(t, writer, request)
+		case http.MethodPost:
+			store.delete(t, writer, request)
+		default:
+			http.Error(writer, "unsupported method "+request.Method, http.StatusMethodNotAllowed)
+		}
+	}))
+
+	t.Cleanup(server.Close)
+
+	return server
+}
+
+// put stores the body of a PutObject request.
+func (s *backupStore) put(t *testing.T, request *http.Request) {
+	t.Helper()
+
+	content, err := io.ReadAll(request.Body)
+	if err != nil {
+		t.Errorf("could not read the upload body: %v", err)
+	}
+
+	key := strings.TrimPrefix(request.URL.Path, "/"+backupBucket+"/")
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.objects[key] = string(content)
+	s.uploads++
+}
+
+// keys returns the stored keys in lexical order.
+func (s *backupStore) keys() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	keys := make([]string, 0, len(s.objects))
+
+	for key := range s.objects {
+		keys = append(keys, key)
+	}
+
+	slices.Sort(keys)
+
+	return keys
+}
+
+// counts returns the number of uploads and delete requests so far.
+func (s *backupStore) counts() (int, int) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return s.uploads, s.deletes
+}
+
+// list answers a ListObjectsV2 request with at most pageSize keys.
+func (s *backupStore) list(t *testing.T, writer http.ResponseWriter, request *http.Request) {
+	t.Helper()
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	prefix := request.URL.Query().Get("prefix")
+
+	keys := make([]string, 0, len(s.objects))
+
+	for key := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+
+	slices.Sort(keys)
+
+	start := 0
+
+	if token := request.URL.Query().Get("continuation-token"); token != "" {
+		parsed, err := strconv.Atoi(token)
+		if err != nil {
+			t.Errorf("invalid continuation token %q: %v", token, err)
+		}
+
+		start = parsed
+	}
+
+	end := min(start+s.pageSize, len(keys))
+
+	result := listBucketResult{
+		Prefix:      prefix,
+		IsTruncated: end < len(keys),
+		NextToken:   strconv.Itoa(end),
+		Contents:    make([]listContent, 0, end-start),
+	}
+
+	for _, key := range keys[start:end] {
+		result.Contents = append(result.Contents, listContent{Key: key})
+	}
+
+	writeXML(t, writer, result)
+}
+
+// delete answers a DeleteObjects request.
+func (s *backupStore) delete(t *testing.T, writer http.ResponseWriter, request *http.Request) {
+	t.Helper()
+
+	content, err := io.ReadAll(request.Body)
+	if err != nil {
+		t.Errorf("could not read the delete body: %v", err)
+	}
+
+	body := deleteRequest{}
+
+	err = xml.Unmarshal(content, &body)
+	if err != nil {
+		t.Errorf("could not parse the delete body: %v", err)
+	}
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.deletes++
+
+	if s.failDelete {
+		writer.WriteHeader(http.StatusForbidden)
+		writeXML(t, writer, s3Error{Code: "AccessDenied", Message: "Access Denied"})
+
+		return
+	}
+
+	for _, object := range body.Objects {
+		delete(s.objects, object.Key)
+	}
+
+	writeXML(t, writer, deleteResult{})
+}
+
+// deleteRequest is the XML body of a DeleteObjects request.
+type deleteRequest struct {
+	XMLName xml.Name           `xml:"Delete"`
+	Objects []deleteRequestKey `xml:"Object"`
+}
+
+// deleteRequestKey is one Object entry of a DeleteObjects request.
+type deleteRequestKey struct {
+	Key string `xml:"Key"`
+}
+
+// listBucketResult is the XML of a ListObjectsV2 response.
+type listBucketResult struct {
+	XMLName     xml.Name      `xml:"ListBucketResult"`
+	Prefix      string        `xml:"Prefix"`
+	IsTruncated bool          `xml:"IsTruncated"`
+	NextToken   string        `xml:"NextContinuationToken,omitempty"`
+	Contents    []listContent `xml:"Contents"`
+}
+
+// listContent is one Contents entry of a ListObjectsV2 response.
+type listContent struct {
+	Key string `xml:"Key"`
+}
+
+// deleteResult is the XML of a DeleteObjects response.
+type deleteResult struct {
+	XMLName xml.Name `xml:"DeleteResult"`
+}
+
+// s3Error is the XML of an S3 error response.
+type s3Error struct {
+	XMLName xml.Name `xml:"Error"`
+	Code    string   `xml:"Code"`
+	Message string   `xml:"Message"`
+}
+
+// writeXML encodes value into the response.
+func writeXML(t *testing.T, writer http.ResponseWriter, value any) {
+	t.Helper()
+
+	encoded, err := xml.Marshal(value)
+	if err != nil {
+		t.Errorf("could not encode the XML response: %v", err)
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
+
+		return
+	}
+
+	writeXMLBytes(t, writer, []byte(xml.Header+string(encoded)))
+}
+
+// writeXMLBytes writes an encoded XML body into the response.
+func writeXMLBytes(t *testing.T, writer http.ResponseWriter, body []byte) {
+	t.Helper()
+
+	writer.Header().Set("Content-Type", "application/xml")
+
+	_, err := writer.Write(body)
+	if err != nil {
+		t.Errorf("could not write the XML response: %v", err)
+	}
+}
+
+// newPruneTestUploader returns an uploader of the fake store with the
+// given retention count.
+func newPruneTestUploader(t *testing.T, endpointURL string, retentionCount int32) *uploader {
+	t.Helper()
+
+	settings := backupSettings(endpointURL)
+	settings.RetentionCount = retentionCount
+
+	upload, err := newUploader(t.Context(), settings)
+	if err != nil {
+		t.Fatalf("newUploader() error = %v", err)
+	}
+
+	return upload
+}
+
+// TestBackupPruneKeepsTheNewestBackups verifies the retention: the
+// newest retentionCount backups stay, the older ones are deleted.
+func TestBackupPruneKeepsTheNewestBackups(t *testing.T) {
+	t.Parallel()
+
+	store := &backupStore{
+		mutex:      sync.Mutex{},
+		objects:    map[string]string{},
+		uploads:    0,
+		deletes:    0,
+		pageSize:   10,
+		failDelete: false,
+	}
+
+	server := newBackupStoreServer(t, store)
+
+	moment := testBackupMoment()
+
+	for hours := 5; hours >= 1; hours-- {
+		store.objects[backupKey(moment.Add(-time.Duration(hours)*time.Hour))] = testSaveContent
+	}
+
+	current := backupKey(moment)
+
+	store.objects[current] = testSaveContent
+
+	upload := newPruneTestUploader(t, server.URL, 3)
+
+	err := upload.prune(t.Context(), logr.Discard(), current)
+	if err != nil {
+		t.Fatalf("prune() error = %v", err)
+	}
+
+	want := []string{
+		backupKey(moment.Add(-2 * time.Hour)),
+		backupKey(moment.Add(-time.Hour)),
+		current,
+	}
+
+	if got := store.keys(); !slices.Equal(got, want) {
+		t.Errorf("remaining keys = %q, want %q", got, want)
+	}
+}
+
+// TestBackupPruneDeletesNothingWithoutRetention verifies that an unset
+// retention count keeps every backup.
+func TestBackupPruneDeletesNothingWithoutRetention(t *testing.T) {
+	t.Parallel()
+
+	store := &backupStore{
+		mutex:      sync.Mutex{},
+		objects:    map[string]string{},
+		uploads:    0,
+		deletes:    0,
+		pageSize:   10,
+		failDelete: false,
+	}
+
+	server := newBackupStoreServer(t, store)
+
+	moment := testBackupMoment()
+
+	for hours := 3; hours >= 1; hours-- {
+		store.objects[backupKey(moment.Add(-time.Duration(hours)*time.Hour))] = testSaveContent
+	}
+
+	upload := newPruneTestUploader(t, server.URL, 0)
+
+	err := upload.prune(t.Context(), logr.Discard(), backupKey(moment))
+	if err != nil {
+		t.Fatalf("prune() error = %v", err)
+	}
+
+	if got := len(store.keys()); got != 3 {
+		t.Errorf("remaining keys = %d, want 3 without a retention count", got)
+	}
+
+	if _, deletes := store.counts(); deletes != 0 {
+		t.Errorf("delete requests = %d, want none", deletes)
+	}
+}
+
+// TestBackupPruneIgnoresForeignKeys verifies that a prune never deletes
+// an object that does not carry the agent's key layout, even when it
+// shares the prefix.
+func TestBackupPruneIgnoresForeignKeys(t *testing.T) {
+	t.Parallel()
+
+	store := &backupStore{
+		mutex:      sync.Mutex{},
+		objects:    map[string]string{},
+		uploads:    0,
+		deletes:    0,
+		pageSize:   10,
+		failDelete: false,
+	}
+
+	server := newBackupStoreServer(t, store)
+
+	store.objects["factorio-map-not-a-date.zip"] = testSaveContent
+	store.objects["factorio-save-20261123-131000.zip"] = testSaveContent
+	store.objects["readme.txt"] = testSaveContent
+
+	current := backupKey(testBackupMoment())
+	store.objects[current] = testSaveContent
+
+	upload := newPruneTestUploader(t, server.URL, 1)
+
+	err := upload.prune(t.Context(), logr.Discard(), current)
+	if err != nil {
+		t.Fatalf("prune() error = %v", err)
+	}
+
+	for _, key := range []string{"factorio-map-not-a-date.zip", "factorio-save-20261123-131000.zip", "readme.txt"} {
+		if _, ok := store.objects[key]; !ok {
+			t.Errorf("prune deleted the foreign object %q", key)
+		}
+	}
+
+	if _, ok := store.objects[current]; !ok {
+		t.Errorf("prune deleted the current backup %q", current)
+	}
+}
+
+// TestBackupPrunePaginates verifies that a prune sees every page of the
+// listing, not just the first one.
+func TestBackupPrunePaginates(t *testing.T) {
+	t.Parallel()
+
+	store := &backupStore{
+		mutex:      sync.Mutex{},
+		objects:    map[string]string{},
+		uploads:    0,
+		deletes:    0,
+		pageSize:   2,
+		failDelete: false,
+	}
+
+	server := newBackupStoreServer(t, store)
+
+	moment := testBackupMoment()
+
+	for hours := 6; hours >= 1; hours-- {
+		store.objects[backupKey(moment.Add(-time.Duration(hours)*time.Hour))] = testSaveContent
+	}
+
+	current := backupKey(moment)
+
+	store.objects[current] = testSaveContent
+
+	upload := newPruneTestUploader(t, server.URL, 3)
+
+	err := upload.prune(t.Context(), logr.Discard(), current)
+	if err != nil {
+		t.Fatalf("prune() error = %v", err)
+	}
+
+	if got := len(store.keys()); got != 3 {
+		t.Errorf("remaining keys = %d, want 3 across the pages", got)
+	}
+}
+
+// TestAgentBackupOnceSurvivesAFailingPrune verifies that a refused
+// delete keeps the upload and is retried by the next backup, so a
+// credential without s3:DeleteObject never stops the backups.
+func TestAgentBackupOnceSurvivesAFailingPrune(t *testing.T) {
+	t.Parallel()
+
+	store := &backupStore{
+		mutex:      sync.Mutex{},
+		objects:    map[string]string{},
+		uploads:    0,
+		deletes:    0,
+		pageSize:   10,
+		failDelete: true,
+	}
+
+	server := newBackupStoreServer(t, store)
+
+	// Two older backups, so the retention count of one has something to
+	// delete even while the delete request is refused.
+	moment := testBackupMoment()
+
+	store.objects[backupKey(moment.Add(-2*time.Hour))] = testSaveContent
+	store.objects[backupKey(moment.Add(-time.Hour))] = testSaveContent
+
+	gameAgent := newBackupTestAgent(t, server.URL)
+
+	gameAgent.setUploader(newPruneTestUploader(t, server.URL, 1))
+
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, testSaveContent, time.Now())
+
+	withinDeadline(t, "the first backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	uploads, deletes := store.counts()
+
+	if uploads != 1 {
+		t.Errorf("uploads = %d, want 1 despite the refused delete", uploads)
+	}
+
+	if deletes != 1 {
+		t.Errorf("delete requests = %d, want 1", deletes)
+	}
+
+	// The next backup retries the delete.
+	withinDeadline(t, "the second backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	if _, retried := store.counts(); retried != 2 {
+		t.Errorf("delete requests after the second backup = %d, want 2", retried)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,11 +31,13 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-logr/logr"
 )
 
 // Backup parameters. Uploads run on an hourly ticker and once after
-// every graceful stop; old objects are never deleted.
+// every graceful stop; backups beyond the retention count are deleted
+// after each successful upload.
 const (
 	backupKeyPrefix      = "factorio-map-"
 	backupKeyTimeFormat  = "20060102-150405"
@@ -43,20 +46,31 @@ const (
 	saveFileSuffix       = ".zip"
 	tempSaveSuffix       = ".tmp.zip"
 
+	// deleteBatchSize is the maximum number of keys one DeleteObjects
+	// request carries, the limit of the S3 API.
+	deleteBatchSize = 1000
+
 	// backupTimeout bounds one upload. A save is tens of megabytes and
 	// can exceed 100 MB, which a minute does not cover on a slow S3
 	// compatible store; a failed upload waits for the next period.
 	backupTimeout = 5 * time.Minute
 )
 
+// errDeleteFailed wraps the summary of a partially failed delete call.
+var errDeleteFailed = errors.New("could not delete the backups")
+
 // errNoSave marks a saves directory without a finished save file.
 var errNoSave = errors.New("no finished save file")
 
-// uploader uploads the save file to an S3-compatible bucket. Only
-// PutObject is used; the object key layout makes old objects stay.
+// uploader uploads the save file to an S3-compatible bucket and prunes
+// the backups beyond the retention count.
 type uploader struct {
 	client *s3.Client
 	bucket string
+
+	// retentionCount is how many of the newest backups stay in the
+	// bucket. Zero keeps every backup.
+	retentionCount int32
 }
 
 // newUploader builds the S3 client for the backup settings. Path-style
@@ -78,7 +92,11 @@ func newUploader(ctx context.Context, settings *BackupSettings) (*uploader, erro
 		options.UsePathStyle = true
 	})
 
-	return &uploader{client: client, bucket: settings.Bucket}, nil
+	return &uploader{
+		client:         client,
+		bucket:         settings.Bucket,
+		retentionCount: settings.RetentionCount,
+	}, nil
 }
 
 // upload stores path under key.
@@ -110,6 +128,146 @@ func (u *uploader) upload(ctx context.Context, log logr.Logger, path, key string
 // factorio-map-20261123-131000.zip.
 func backupKey(t time.Time) string {
 	return backupKeyPrefix + t.UTC().Format(backupKeyTimeFormat) + ".zip"
+}
+
+// isBackupKey reports whether key is one of the object keys this agent
+// wrote, so a prune never deletes a foreign object that shares the
+// prefix. The key layout is fixed width, which makes the lexical order
+// of the keys the order of the uploads.
+func isBackupKey(key string) bool {
+	rest, hasPrefix := strings.CutPrefix(key, backupKeyPrefix)
+	if !hasPrefix {
+		return false
+	}
+
+	stamp, hasSuffix := strings.CutSuffix(rest, ".zip")
+	if !hasSuffix {
+		return false
+	}
+
+	_, err := time.Parse(backupKeyTimeFormat, stamp)
+
+	return err == nil
+}
+
+// prune deletes the backups beyond the retention count, keeping the
+// newest ones. current is the key just uploaded: it is never deleted,
+// so an empty or stale listing can never remove the newest save.
+func (u *uploader) prune(ctx context.Context, log logr.Logger, current string) error {
+	if u.retentionCount <= 0 {
+		return nil
+	}
+
+	keys, err := u.listBackupKeys(ctx)
+	if err != nil {
+		return err
+	}
+
+	slices.Sort(keys)
+
+	keep := 0
+
+	stale := make([]string, 0, len(keys))
+
+	for _, key := range slices.Backward(keys) {
+		if keep < int(u.retentionCount) || key == current {
+			keep++
+
+			continue
+		}
+
+		stale = append(stale, key)
+	}
+
+	if len(stale) == 0 {
+		log.Info("Kept every backup", "count", keep, "retentionCount", u.retentionCount)
+
+		return nil
+	}
+
+	err = u.deleteKeys(ctx, stale)
+	if err != nil {
+		return err
+	}
+
+	log.Info("Deleted the old backups", "deleted", len(stale), "kept", keep, "retentionCount", u.retentionCount)
+
+	return nil
+}
+
+// listBackupKeys returns every object key below the backup prefix.
+func (u *uploader) listBackupKeys(ctx context.Context) ([]string, error) {
+	input := &s3.ListObjectsV2Input{ //nolint:exhaustruct_v5 // Only the bucket and prefix matter.
+		Bucket: aws.String(u.bucket),
+		Prefix: aws.String(backupKeyPrefix),
+	}
+
+	paginator := s3.NewListObjectsV2Paginator(u.client, input)
+
+	keys := []string{}
+
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("could not list the backups of %s: %w", u.bucket, err)
+		}
+
+		for _, object := range page.Contents {
+			if object.Key != nil && isBackupKey(*object.Key) {
+				keys = append(keys, *object.Key)
+			}
+		}
+	}
+
+	return keys, nil
+}
+
+// deleteKeys deletes keys in batches of deleteBatchSize.
+func (u *uploader) deleteKeys(ctx context.Context, keys []string) error {
+	for start := 0; start < len(keys); start += deleteBatchSize {
+		end := min(start+deleteBatchSize, len(keys))
+
+		objects := make([]types.ObjectIdentifier, 0, end-start)
+
+		for _, key := range keys[start:end] {
+			objects = append(objects, types.ObjectIdentifier{ //nolint:exhaustruct_v5 // A delete needs the key only.
+				Key: aws.String(key),
+			})
+		}
+
+		input := &s3.DeleteObjectsInput{ //nolint:exhaustruct_v5 // Only the bucket and the keys matter.
+			Bucket: aws.String(u.bucket),
+			Delete: &types.Delete{Objects: objects, Quiet: aws.Bool(true)},
+		}
+
+		output, err := u.client.DeleteObjects(ctx, input)
+		if err != nil {
+			return fmt.Errorf("could not delete %d backups of %s: %w", len(objects), u.bucket, err)
+		}
+
+		if len(output.Errors) > 0 {
+			return fmt.Errorf("could not delete %d of %d backups of %s: %w",
+				len(output.Errors), len(objects), u.bucket, deleteError(output.Errors))
+		}
+	}
+
+	return nil
+}
+
+// deleteError summarizes the errors of one DeleteObjects response in a
+// static error, so callers can compare it.
+func deleteError(errors []types.Error) error {
+	key, message := "?", "no message"
+
+	if errors[0].Key != nil {
+		key = *errors[0].Key
+	}
+
+	if errors[0].Message != nil {
+		message = *errors[0].Message
+	}
+
+	return fmt.Errorf("%w: key %s: %s", errDeleteFailed, key, message)
 }
 
 // regionFromEndpointURL derives the SigV4 region from an S3 endpoint
@@ -149,8 +307,9 @@ func (a *Agent) backupLoop(ctx context.Context) {
 	}
 }
 
-// backupOnce uploads the newest save file one time. It does nothing
-// while backups are disabled.
+// backupOnce uploads the newest save file one time and then prunes the
+// backups beyond the retention count. It does nothing while backups are
+// disabled.
 func (a *Agent) backupOnce(ctx context.Context) {
 	upload := a.currentUploader()
 	if upload == nil {
@@ -167,9 +326,19 @@ func (a *Agent) backupOnce(ctx context.Context) {
 		return
 	}
 
-	err = upload.upload(ctx, a.log, path, backupKey(a.now()))
+	key := backupKey(a.now())
+
+	err = upload.upload(ctx, a.log, path, key)
 	if err != nil {
 		a.log.Error(err, "Could not upload the save file")
+
+		return
+	}
+
+	// A failed prune keeps the upload: the next one retries it.
+	err = upload.prune(ctx, a.log, key)
+	if err != nil {
+		a.log.Error(err, "Could not delete the old backups")
 	}
 }
 

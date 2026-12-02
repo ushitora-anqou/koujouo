@@ -17,6 +17,10 @@ struct BackupSettings {
   bucket          @1 :Text;
   accessKeyID     @2 :Text;  # from spec.backup.credentials.accessKeyId
   secretAccessKey @3 :Text;  # from spec.backup.credentials.secretAccessKey
+  # How many of the newest backups stay in the bucket; older ones are
+  # deleted after each successful upload. 0 keeps every backup, like an
+  # agent that predates the field.
+  retentionCount  @4 :Int32;
 }
 
 struct Config {
@@ -25,7 +29,7 @@ struct Config {
   files              @1 :List(File);  # config.ini, whitelist.json, ...
   discordWebhookURL  @2 :Text;        # empty disables notifications
   leaveTimeoutSeconds @3 :Int32;      # 0 = default (60)
-  backup             @4 :BackupSettings;  # zero value disables backups
+  backup             @4 :BackupSettings;  # zero value disables backups; retentionCount 0 keeps every backup
   downloadUsername   @5 :Text;        # for experimental/old builds; empty for stable
   downloadToken      @6 :Text;
 }

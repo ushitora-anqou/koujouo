@@ -1296,6 +1296,8 @@ func readRPCBackup(rpcConfig rpcapi.Config, config *Config) error {
 		return fmt.Errorf("could not read the backup secret access key: %w", err)
 	}
 
+	settings.RetentionCount = backup.RetentionCount()
+
 	if settings.EndpointURL == "" || settings.Bucket == "" {
 		return nil
 	}

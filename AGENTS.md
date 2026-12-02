@@ -91,7 +91,8 @@ mounts. `status` takes no token, on purpose (see the token bullet below).
 - **Agent** (`/kojouo/agent`, PID 1) downloads the Factorio build of `spec.gameVersion`
   onto a generic ephemeral volume (`/opt/koujouo`), runs the game as its child process and
   owns its lifecycle: drain over RCON, save on SIGINT, Discord notifications, hourly S3
-  backups and the graceful stop on SIGTERM. The build follows the architecture of the agent
+  backups that delete the ones beyond `spec.backup.retentionCount`, and the graceful stop on
+  SIGTERM. The build follows the architecture of the agent
   (`gameLayoutFor` in `internal/agent/download.go`): `headless/linux64` with
   `bin/x64/factorio` on amd64 and `headless/linux-arm64` with `bin/arm64/factorio` on arm64,
   because the game runs in the agent's own process tree; any other architecture is an error.
@@ -137,7 +138,7 @@ README.md).
   (`agentConfig.configHash` in `internal/controller/agentconfig.go`). Once the agent is
   reachable, every reconcile resolves the references and hashes the whole configuration: game
   version, the file names and contents, the Discord webhook URL, the leave timeout, the backup
-  endpoint/bucket/keys and the download credentials. The hash goes into
+  endpoint/bucket/keys/retention count and the download credentials. The hash goes into
   `status.observedConfigHash` only after a successful configure (never from the progress
   polls, never after a failure, so the next reconcile retries), and `needsConfigure` compares
   it as well, so editing `config.ini` or rotating a Secret reconfigures the agent on the next
@@ -668,7 +669,7 @@ code:
 | Long game output lines, a webhook that does not answer, an overlong stream that must still be drained | `internal/agent/logs_test.go` |
 | The default `config.ini` of a configuration without `spec.gameConfig`, and the delivered one winning | `internal/agent/config_test.go` |
 | `Shutdown` returning at its deadline while a configure holds the lock, the resume retry of a transient failure, a game that exits on its own reaching `Fatal()` and a graceful stop staying out of it | `internal/agent/agent_test.go` |
-| A failing S3 endpoint and an empty saves directory: the backup is logged and skipped, the loop still ends with its context | `internal/agent/backup_test.go` |
+| A failing S3 endpoint and an empty saves directory: the backup is logged and skipped, the loop still ends with its context. `retentionCount` deletes only the agent's own keys beyond the newest N, keeps everything when unset, ignores foreign keys sharing the prefix, and a refused `DeleteObjects` keeps the upload and is retried by the next backup | `internal/agent/backup_test.go` |
 
 **E2E suite** (`test/e2e/`, build tag `e2e`)
 

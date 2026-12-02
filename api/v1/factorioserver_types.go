@@ -88,7 +88,8 @@ type FactorioServerSpec struct {
 	Notification *NotificationSpec `json:"notification,omitempty"`
 
 	// backup configures the periodic upload of the save file to an
-	// S3-compatible object storage. Old objects are never deleted.
+	// S3-compatible object storage. Old objects are deleted when
+	// retentionCount is set.
 	// +optional
 	Backup *BackupSpec `json:"backup,omitempty"`
 
@@ -150,6 +151,14 @@ type BackupSpec struct {
 	// and secret access key.
 	// +kubebuilder:validation:Required
 	Credentials *S3Credentials `json:"credentials"`
+
+	// retentionCount is how many of the newest backups stay in the
+	// bucket. Older backups are deleted after each successful upload,
+	// which needs s3:ListBucket and s3:DeleteObject on the bucket.
+	// Unset keeps every backup.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	RetentionCount *int32 `json:"retentionCount,omitempty"`
 }
 
 // S3Credentials references the static S3 credentials.

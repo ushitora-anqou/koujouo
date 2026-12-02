@@ -142,7 +142,7 @@ resp, err := conn.Execute("/players online count")
 | module path | `github.com/aws/aws-sdk-go-v2/config`、`github.com/aws/aws-sdk-go-v2/credentials`、`github.com/aws/aws-sdk-go-v2/service/s3`（いずれも `go get ...@latest` で v1.x 系） |
 | メンテ状況 | AWS 公式。モジュール分割されており S3 のために必要な部品だけを依存に追加できる |
 
-`minio-go` との比較: minio-go は単一 large モジュールで S3 互換に特化しており記述は短いが、API surface が大きく依存が重い。Backblaze B2 は AWS SigV4 互換を公式に掲げており、aws-sdk-go-v2 + カスタム endpoint + path-style での運用実績が豊富である。本 operator の用途は「既知キーへの PutObject のみ（削除・一覧なし）」で最小限のため、aws-sdk-go-v2 を選ぶ。
+`minio-go` との比較: minio-go は単一 large モジュールで S3 互換に特化しており記述は短いが、API surface が大きく依存が重い。Backblaze B2 は AWS SigV4 互換を公式に掲げており、aws-sdk-go-v2 + カスタム endpoint + path-style での運用実績が豊富である。本 operator の用途は「既知キーへの PutObject + 保持世代を超えた古いキーの ListObjectsV2 / DeleteObjects」で最小限のため、aws-sdk-go-v2 を選ぶ。
 
 B2 対応の構成（`BaseEndpoint` + `UsePathStyle` + static credentials）:
 
@@ -360,6 +360,7 @@ Kubernetes API conventions（`sig-architecture/api-conventions.md`）と CloudNa
 | `backup.endpoint` | `backup.endpointURL`（required） | CNPG `BarmanObjectStoreConfiguration.EndpointURL` と同一命名 |
 | `backup.bucket` | `backup.bucket`（required） | Velero `objectStorage.bucket` と同一 |
 | `backup.s3Credentials`（2 selector） | `backup.credentials` 構造体 `{accessKeyId, secretAccessKey *corev1.SecretKeySelector}`（両方 required） | CNPG `S3Credentials`（`accessKeyId` / `secretAccessKey`、両方の設定を必須化する CEL/XValidation）と同一。B2 のリージョンは endpoint URL に含まれるため `region` フィールドは省く（SigV4 のリージョンは endpoint URL から解析される。不可欠なら将来追加） |
+| （追加）`backup.retentionCount` | `backup.retentionCount *int32`（optional、Minimum 1） | Velero `BackupStorageLocationSpec` の `ttl` は期間だが、本 operator は世代数。CNPG の `RetentionPolicy`（`retentionPolicy: "30d"`）は期間で、オブジェクト削除はバケット側。アップロードのたびに削除するため世代数が単純で、未指定なら従来どおり削除しない |
 | `gameConfig.configMapRef` | `gameConfig.config corev1.ConfigMapKeySelector`（required） | キー指定が必要なため `LocalObjectReference` ではなく `ConfigMapKeySelector`。フィールド名は用途ベース |
 | `gameConfig.whitelistConfigMapRef` | `gameConfig.serverWhitelist *corev1.ConfigMapKeySelector`（optional） | Factorio 用語は server whitelist。キー指定が必要なため同上 |
 | （プランのコメントのみ）`downloadCredentials` | `downloadCredentials {username, token *corev1.SecretKeySelector}`（optional） | experimental/旧版ビルドの `?username=&token=` 用。Secret 参照は SecretKeySelector で統一 |
@@ -486,6 +487,14 @@ type BackupSpec struct {
 	// and secret access key.
 	// +kubebuilder:validation:Required
 	Credentials *S3Credentials `json:"credentials"`
+
+	// retentionCount is how many of the newest backups stay in the
+	// bucket. Older backups are deleted after each successful upload,
+	// which needs s3:ListBucket and s3:DeleteObject on the bucket.
+	// Unset keeps every backup.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	RetentionCount *int32 `json:"retentionCount,omitempty"`
 }
 
 // S3Credentials references the static S3 credentials.
@@ -643,6 +652,10 @@ struct BackupSettings {
   bucket          @1 :Text;
   accessKeyID     @2 :Text;  # from spec.backup.credentials.accessKeyId
   secretAccessKey @3 :Text;  # from spec.backup.credentials.secretAccessKey
+  # How many of the newest backups stay in the bucket; older ones are
+  # deleted after each successful upload. 0 keeps every backup, like an
+  # agent that predates the field.
+  retentionCount  @4 :Int32;
 }
 
 struct Config {
@@ -848,7 +861,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 | graceful stop 状態機械 | `internal/agent/stop.go` | プレイヤー 0 人なら即 SIGINT、1 人以上なら rcon 呼び出し→退出検知/タイムアウト。rcon とプロセスは偽物（interface）。`leaveTimeoutSeconds: 0` は待たない |
 | tar.xz 展開 | `internal/agent/download.go` | 小さな .tar.xz を fixture に展開検証、パストラバーサ (`../`) 拒否 |
 | Discord 投稿 | `internal/agent/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
-| S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
+| S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。インメモリの S3 fake（PutObject / ListObjectsV2 のページング / DeleteObjects）で `retentionCount` を超えた古いキーだけが消えること、未指定なら何も消さないこと、キー形式に合わないオブジェクトを消さないこと、DeleteObjects が拒否されてもアップロードが成立して次のアップロードで削除を再試行すること。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
 | capnp プロトコル | `rpc/` + `internal/agent` | `net.Pipe` 上で本物の rpc.Serve/NewConn を使い、configure/status/stop/upgrade（小バイナリ）の往復を検証。RPC トークン: `Options.Token` を設定した agent で status はトークン無しで成功し、configure / stop / upgrade は誤ったトークンを拒否し、正しいトークンは通り、`Options.TokenFile` の場合は毎回読み直して書き換え後の値を次の呼び出しが見ること（`TestAgentRejectsAWrongToken`、`TestAgentReadsTheTokenFile`）。`Shutdown` が期限で戻ること（`TestShutdownReturnsWhenTheConfigureHoldsTheLock`）、resume の一時失敗の再試行（`TestResumeRetriesATransientFailure`）。ゲームの異常終了が `Fatal()` に届くこと（`TestAgentReportsACrashedGame`）と、要求された stop が fatal 経路に入らないこと（`TestAgentKeepsAGracefulStopOutOfTheFatalChannel`） |
 | 既定 config.ini | `internal/agent/config.go` | 配信ファイルが空のときに `<saveDir>/config.ini` の `write-data` が saveDir を指すこと、配信された config.ini を上書きしないこと |
 | state 復元 | `internal/agent/config.go` | キャッシュ JSON の往復 |
