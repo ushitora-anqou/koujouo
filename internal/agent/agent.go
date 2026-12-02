@@ -722,7 +722,12 @@ func (a *Agent) applyConfigLocked(ctx context.Context, config *Config) error {
 // configured version, downloading it when it is not cached yet. It must
 // be called with the lifecycle lock held.
 func (a *Agent) ensureBinaryLocked(ctx context.Context, config *Config) (string, error) {
-	binary := gameBinaryPath(a.cacheDir, config.GameVersion)
+	layout, err := currentGameLayout()
+	if err != nil {
+		return "", fmt.Errorf("could not ensure the game binary: %w", err)
+	}
+
+	binary := gameBinaryPath(layout, a.cacheDir, config.GameVersion)
 
 	_, statErr := os.Stat(binary)
 	if statErr == nil {
@@ -731,7 +736,7 @@ func (a *Agent) ensureBinaryLocked(ctx context.Context, config *Config) (string,
 
 	a.setPhaseLocked(rpcapi.Phase_downloading)
 
-	binary, err := ensureBinary(ctx, a.log, a.httpClient,
+	binary, err = ensureBinary(ctx, a.log, a.httpClient,
 		a.cacheDir, config.GameVersion, config.DownloadUsername, config.DownloadToken)
 	if err != nil {
 		return "", fmt.Errorf("could not ensure the game binary: %w", err)

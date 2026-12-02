@@ -34,30 +34,41 @@ import (
 )
 
 // TestDownloadURL verifies the download URL assembly, with and without
-// credentials.
+// credentials, for both architectures.
 func TestDownloadURL(t *testing.T) {
 	t.Parallel()
 
-	got := downloadURL(testGameVersion, "", "")
-	if want := "https://factorio.com/get-download/" + testGameVersion + "/headless/linux64"; got != want {
-		t.Errorf("downloadURL() = %q, want %q", got, want)
-	}
+	for _, test := range []struct {
+		name  string
+		arch  string
+		build string
+	}{
+		{name: testArchAMD64, arch: testArchAMD64, build: testBuildAMD64},
+		{name: testArchARM64, arch: testArchARM64, build: testBuildARM64},
+	} {
+		layout := mustGameLayout(t, test.arch)
 
-	got = downloadURL(testGameVersion, "user@example.com", "tok-en")
+		got := downloadURL(layout, testGameVersion, "", "")
+		if want := "https://factorio.com/get-download/" + testGameVersion + "/headless/" + test.build; got != want {
+			t.Errorf("%s: downloadURL() = %q, want %q", test.name, got, want)
+		}
 
-	parsed, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("could not parse %q: %v", got, err)
-	}
+		got = downloadURL(layout, testGameVersion, "user@example.com", "tok-en")
 
-	location := parsed.Scheme + "://" + parsed.Host + parsed.Path
-	if want := "https://factorio.com/get-download/2.1.24/headless/linux64"; location != want {
-		t.Errorf("downloadURL() path = %q, want %q", location, want)
-	}
+		parsed, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("%s: could not parse %q: %v", test.name, got, err)
+		}
 
-	query := parsed.Query()
-	if query.Get("username") != "user@example.com" || query.Get("token") != "tok-en" {
-		t.Errorf("downloadURL() query = %v, want username and token", query)
+		location := parsed.Scheme + "://" + parsed.Host + parsed.Path
+		if want := "https://factorio.com/get-download/2.1.24/headless/" + test.build; location != want {
+			t.Errorf("%s: downloadURL() path = %q, want %q", test.name, location, want)
+		}
+
+		query := parsed.Query()
+		if query.Get("username") != "user@example.com" || query.Get("token") != "tok-en" {
+			t.Errorf("%s: downloadURL() query = %v, want username and token", test.name, query)
+		}
 	}
 }
 
@@ -82,7 +93,7 @@ func TestEnsureBinary(t *testing.T) {
 		t.Fatalf("ensureBinary() error = %v", err)
 	}
 
-	if want := gameBinaryPath(cacheDir, archiveVersion); binary != want {
+	if want := gameBinaryPath(archiveServer.layout, cacheDir, archiveVersion); binary != want {
 		t.Errorf("ensureBinary() = %q, want %q", binary, want)
 	}
 
@@ -150,7 +161,12 @@ func TestEnsureBinaryReportsADownloadFailure(t *testing.T) {
 		t.Fatalf("ensureBinary() = %q, want an error", binary)
 	}
 
-	_, statErr := os.Stat(gameBinaryPath(cacheDir, archiveVersion))
+	layout, layoutErr := currentGameLayout()
+	if layoutErr != nil {
+		t.Fatalf("could not resolve the game layout: %v", layoutErr)
+	}
+
+	_, statErr := os.Stat(gameBinaryPath(layout, cacheDir, archiveVersion))
 	if !os.IsNotExist(statErr) {
 		t.Errorf("a failed download left a game binary behind (stat error = %v)", statErr)
 	}
@@ -245,6 +261,7 @@ func linkEntry(target string) tarEntry {
 // tests need neither the real endpoint nor the default HTTP transport.
 type downloadEndpoint struct {
 	client   *http.Client
+	layout   gameLayout
 	mutex    sync.Mutex
 	requests []string
 }
@@ -281,15 +298,23 @@ func (e *downloadEndpoint) queries() string {
 }
 
 // buildGameArchive builds the tar.xz archive of a fake game whose binary
-// holds content. The extra entries are added next to the game layout.
+// holds content, in the layout of the build for the architecture of the
+// agent. The extra entries are added next to the game layout.
 func buildGameArchive(t *testing.T, content string, extra map[string]tarEntry) []byte {
 	t.Helper()
+
+	layout, err := currentGameLayout()
+	if err != nil {
+		t.Fatalf("could not resolve the game layout: %v", err)
+	}
+
+	binaryDir, _ := filepath.Split(layout.binary)
 
 	entries := map[string]tarEntry{
 		"factorio/":                 dirEntry(),
 		"factorio/bin/":             dirEntry(),
-		"factorio/bin/x64/":         dirEntry(),
-		"factorio/bin/x64/factorio": fileEntry(0o755, content),
+		"factorio/" + binaryDir:     dirEntry(),
+		"factorio/" + layout.binary: fileEntry(0o755, content),
 	}
 
 	maps.Copy(entries, extra)
@@ -302,15 +327,20 @@ func buildGameArchive(t *testing.T, content string, extra map[string]tarEntry) [
 func serveArchive(t *testing.T) *downloadEndpoint {
 	t.Helper()
 
+	layout, err := currentGameLayout()
+	if err != nil {
+		t.Fatalf("could not resolve the game layout: %v", err)
+	}
+
 	archive := buildGameArchive(t, archiveBinaryContent, map[string]tarEntry{
 		"factorio/data/":     dirEntry(),
 		"factorio/data/core": fileEntry(0o644, "core\n"),
 	})
 
-	endpoint := &downloadEndpoint{}
+	endpoint := &downloadEndpoint{layout: layout}
 
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/get-download/"+archiveVersion+"/headless/linux64" {
+		if request.URL.Path != "/get-download/"+archiveVersion+"/headless/"+layout.download {
 			t.Errorf("unexpected download path %q", request.URL.Path)
 
 			http.NotFound(writer, request)

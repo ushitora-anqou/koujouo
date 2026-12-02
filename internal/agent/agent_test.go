@@ -172,9 +172,14 @@ func newRPCAgent(t *testing.T, log logr.Logger, options Options) (rpcapi.Agent, 
 func plantFakeFactorio(t *testing.T, cacheDir, version string) {
 	t.Helper()
 
-	binary := gameBinaryPath(cacheDir, version)
+	layout, err := currentGameLayout()
+	if err != nil {
+		t.Fatalf("could not resolve the game layout: %v", err)
+	}
 
-	err := os.MkdirAll(filepath.Dir(binary), directoryFileMode)
+	binary := gameBinaryPath(layout, cacheDir, version)
+
+	err = os.MkdirAll(filepath.Dir(binary), directoryFileMode)
 	if err != nil {
 		t.Fatalf("could not create the binary directory: %v", err)
 	}

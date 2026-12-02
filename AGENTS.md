@@ -91,7 +91,11 @@ mounts. `status` takes no token, on purpose (see the token bullet below).
 - **Agent** (`/kojouo/agent`, PID 1) downloads the Factorio build of `spec.gameVersion`
   onto a generic ephemeral volume (`/opt/koujouo`), runs the game as its child process and
   owns its lifecycle: drain over RCON, save on SIGINT, Discord notifications, hourly S3
-  backups and the graceful stop on SIGTERM. The save data and the agent state live on the
+  backups and the graceful stop on SIGTERM. The build follows the architecture of the agent
+  (`gameLayoutFor` in `internal/agent/download.go`): `headless/linux64` with
+  `bin/x64/factorio` on amd64 and `headless/linux-arm64` with `bin/arm64/factorio` on arm64,
+  because the game runs in the agent's own process tree; any other architecture is an error.
+  The save data and the agent state live on the
   user's PVC (`/var/lib/koujouo`), so the world survives suspension and Pod replacement.
 
 A running server is reconciled in this order: ensure the StatefulSet and the NetworkPolicy →
@@ -486,13 +490,20 @@ the unit and envtest suites, which take minutes.
   `go mod tidy` runs before `make all`, so a `go.mod`/`go.sum` that tidy would rewrite fails here
   too.
 - `e2e.yml` runs `go mod tidy`, then `make test-e2e`, on every pull request, on every push to
-  `master`, nightly at 18:00 UTC (03:00 JST) and on a manual dispatch. It keeps the log of the
-  suite as an artifact when it fails (`tee e2e.log`, `actions/upload-artifact`), dumps the state of
+  `master`, nightly at 18:00 UTC (03:00 JST) and on a manual dispatch. It runs once per
+  architecture, like `ci.yml`: `linux/amd64` on `ubuntu-latest` and `linux/arm64` on
+  `ubuntu-26.04-arm`, with `fail-fast: false`. The job-level `concurrency` names the architecture
+  as well as the ref, so the two jobs of a run do not cancel each other. It keeps the log of the
+  suite as an artifact when it fails (`tee e2e.log`, `actions/upload-artifact`, named per
+  architecture so the two jobs do not collide), dumps the state of
   the cluster (`kubectl get all -A`, the events, the manager log, the Pods), and always deletes the
   Kind cluster `koujouo-test-e2e`: a runner is thrown away, so a failed run leaves no cluster to
   debug. The job has `timeout-minutes: 90`: `E2E_TIMEOUT` is 60m, and the image builds and the
   cluster need the rest. `make test-e2e` receives `DISCORD_WEBHOOK_URL` from a repository secret of
   the same name when one is configured; without it the suite runs without Discord notifications.
+  The Kind node image and the busybox/curl Pods the suite runs are multi-arch, and the agent
+  downloads the Factorio build of the runner architecture (`linux64` on amd64, `linux-arm64` on
+  arm64), so the same suite runs on both.
 - `release.yml` is separate: it builds `nix build .#dockerImage` and publishes it to GHCR (see the
   next paragraph). The image jobs do not go through the Makefile, so a change of a `make` target
   cannot break them; only its `chart` job runs `make release-chart`.
@@ -683,6 +694,8 @@ the same save. The scenarios assert on the `FactorioServer` status and on the ag
   Factorio` appears once, and that the StatefulSet pod template names the new image.
 - Needs Docker, outbound access to `factorio.com` (the agent downloads Factorio 2.1.24 and
   2.1.25) and up to `E2E_TIMEOUT` (60 minutes by default); cert-manager is not installed.
+  The agent fetches the build of the runner architecture, so the suite covers the amd64 and
+  the arm64 download path alike.
 - The image comes from the Nix flake: stage or commit your changes first, otherwise the suite
   tests the last committed build against CRDs generated from the working tree.
 - `AfterSuite` uninstalls the release with `helm uninstall`, then deletes the CRD — it carries
