@@ -461,9 +461,12 @@ There are two CI workflows. `ci.yml` runs the gate a commit has to pass, `make a
 `make check-uncomitted`; `e2e.yml` runs the Kind end-to-end suite, `make test-e2e`, on its own,
 because the suite needs Docker and up to 60 minutes.
 
-`ci.yml` runs on every push to `master` and on every pull request: one job on
-`ubuntu-latest` that does `go mod tidy`, then `make all`, then `make check-uncomitted` —
-the same two commands a commit has to pass locally. The push trigger names `master` only:
+`ci.yml` runs on every push to `master` and on every pull request: one job per architecture —
+`linux/amd64` on `ubuntu-latest` and `linux/arm64` on `ubuntu-26.04-arm`, the native arm64
+runner the release builds the image on — that does `go mod tidy`, then `make all`, then
+`make check-uncomitted` — the same two commands a commit has to pass locally. The matrix uses
+`fail-fast: false`, so a failure on one architecture does not cancel the other. The push
+trigger names `master` only:
 a branch of this repository with an open pull request would otherwise run the job twice,
 once for the push and once for the pull request. The checkout fetches the full history
 (`fetch-depth: 0`): `make test` scans it for secrets with gitleaks, and a shallow clone would
