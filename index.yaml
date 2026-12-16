@@ -1,0 +1,15 @@
+apiVersion: v1
+entries:
+  koujouo:
+  - apiVersion: v2
+    appVersion: 0.1.0
+    created: "2026-12-16T11:53:14.843333946Z"
+    description: A Kubernetes operator that hosts headless Factorio servers.
+    digest: 2b55b4b8db789c4d555d511dc86eb67ae062f43bb92dbf2bf3f8ae09fa2c49e7
+    icon: https://raw.githubusercontent.com/ushitora-anqou/koujouo/master/charts/koujouo/icon.svg
+    name: koujouo
+    type: application
+    urls:
+    - https://github.com/ushitora-anqou/koujouo/releases/download/v0.1.0/koujouo-0.1.0.tgz
+    version: 0.1.0
+generated: "2026-12-16T11:53:14.843343944Z"
