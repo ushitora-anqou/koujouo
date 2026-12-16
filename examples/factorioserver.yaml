@@ -49,14 +49,6 @@ spec:
   #   # only for an image in a private registry.
   #   imagePullSecrets:
   #     - name: my-registry-secret
-  # ephemeralVolume:
-  #   volumeClaimTemplate:
-  #     spec:
-  #       storageClassName: fast-storage
-  #       accessModes: ["ReadWriteOnce"]
-  #       resources:
-  #         requests:
-  #           storage: 2Gi
   # downloadCredentials:
   #   username:
   #     name: factorioserver-sample-secrets

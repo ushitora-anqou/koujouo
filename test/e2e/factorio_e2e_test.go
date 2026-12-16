@@ -516,7 +516,6 @@ var _ = Describe("FactorioServer", Ordered, func() {
 			g.Expect(agent.Command).To(Equal([]string{resources.AgentCommand}))
 			g.Expect(agent.VolumeMounts).To(ConsistOf(
 				HaveField("Name", resources.SavesVolumeName),
-				HaveField("Name", resources.GameVolumeName),
 				// The agent reads its RPC token from the file the
 				// controller mounts read-only.
 				SatisfyAll(
@@ -757,15 +756,14 @@ var _ = Describe("FactorioServer", Ordered, func() {
 		expectAgentPodRunning(resourceTimeout)
 		followAgentLogs()
 
-		By("waiting for the game to run") // includes the download of the headless build again
+		By("waiting for the game to run") // reuses the cached game build of the save volume
 		expectRunning(secondGameVersion, gameStartTimeout)
 		expectGameHosted(agentLogs.Text)
 
-		By("checking that the agent reused the save file")
-		Expect(agentLogs.Text()).To(SatisfyAll(
-			ContainSubstring(logExtracted),
-			ContainSubstring(logStarted),
-		))
+		By("checking that the agent reused the save file and the game build")
+		Expect(agentLogs.Text()).To(ContainSubstring(logStarted))
+		Expect(agentLogs.Text()).NotTo(ContainSubstring(logExtracted),
+			"the agent downloaded the game again although the save volume caches it")
 		Expect(agentLogs.Text()).NotTo(ContainSubstring(logNoSave),
 			"the agent created a new save file instead of resuming the existing one")
 		expectHealthyAgentLog(agentLogs.Text())

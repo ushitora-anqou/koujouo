@@ -112,7 +112,7 @@
         agentConfig = pkgs.writeText "agent.yaml" ''
           listenAddress: ":9550"
           saveDir: /var/lib/koujouo
-          cacheDir: /opt/koujouo
+          cacheDir: /var/lib/koujouo/cache
           tokenFile: /var/run/koujouo/token
           log:
             development: false

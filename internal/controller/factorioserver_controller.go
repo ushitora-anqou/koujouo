@@ -31,7 +31,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -1010,10 +1009,15 @@ func containerDrifted(existing, desired *corev1.Container) bool {
 		!equality.Semantic.DeepEqual(existing.SecurityContext, desired.SecurityContext)
 }
 
-// volumesDrifted compares the volume fields the controller owns. The
-// ephemeral volume claim template is compared only on the fields the
-// controller sets, because the API server defaults the rest.
+// volumesDrifted compares the volume fields the controller owns: the save
+// PersistentVolumeClaim and the agent token Secret.
 func volumesDrifted(existing, desired []corev1.Volume) bool {
+	// A removed volume (the legacy game volume of older StatefulSets) has to
+	// disappear as well, not only the volumes that are still desired.
+	if len(existing) != len(desired) {
+		return true
+	}
+
 	existingSaves := volumeOf(existing, resources.SavesVolumeName)
 
 	desiredSaves := volumeOf(desired, resources.SavesVolumeName)
@@ -1026,15 +1030,7 @@ func volumesDrifted(existing, desired []corev1.Volume) bool {
 	desiredTokenSecret, desiredTokenMode := secretVolumeSourceOf(
 		volumeOf(desired, resources.AgentTokenVolumeName))
 
-	if existingTokenSecret != desiredTokenSecret || existingTokenMode != desiredTokenMode {
-		return true
-	}
-
-	existingGame := volumeOf(existing, resources.GameVolumeName)
-	desiredGame := volumeOf(desired, resources.GameVolumeName)
-
-	return ephemeralStorageOf(existingGame) != ephemeralStorageOf(desiredGame) ||
-		!equality.Semantic.DeepEqual(ephemeralAccessModesOf(existingGame), ephemeralAccessModesOf(desiredGame))
+	return existingTokenSecret != desiredTokenSecret || existingTokenMode != desiredTokenMode
 }
 
 // secretVolumeSourceOf returns the Secret name and the default mode of a
@@ -1066,38 +1062,6 @@ func claimNameOf(volume *corev1.Volume) string {
 	}
 
 	return volume.PersistentVolumeClaim.ClaimName
-}
-
-// ephemeralStorageOf returns the storage request of the generic
-// ephemeral volume.
-func ephemeralStorageOf(volume *corev1.Volume) resource.Quantity {
-	template := ephemeralTemplateOf(volume)
-	if template == nil {
-		return resource.Quantity{}
-	}
-
-	return template.Spec.Resources.Requests[corev1.ResourceStorage]
-}
-
-// ephemeralAccessModesOf returns the access modes of the generic
-// ephemeral volume.
-func ephemeralAccessModesOf(volume *corev1.Volume) []corev1.PersistentVolumeAccessMode {
-	template := ephemeralTemplateOf(volume)
-	if template == nil {
-		return nil
-	}
-
-	return template.Spec.AccessModes
-}
-
-// ephemeralTemplateOf returns the volume claim template of the generic
-// ephemeral volume, or nil.
-func ephemeralTemplateOf(volume *corev1.Volume) *corev1.PersistentVolumeClaimTemplate {
-	if volume == nil || volume.Ephemeral == nil {
-		return nil
-	}
-
-	return volume.Ephemeral.VolumeClaimTemplate
 }
 
 // findAgentPod returns the agent Pod of server and whether it exists.

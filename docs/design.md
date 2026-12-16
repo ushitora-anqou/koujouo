@@ -9,8 +9,8 @@
 - controller イメージに agent バイナリを同梱する（CNPG 方式）。`spec.agent.image` は存在しない。
 - agent は PID 1 として `/kojouo/agent` を実行する。tini 不要（agent が子プロセスを回収する）。
 - controller ↔ agent は Cap'n Proto RPC over plain TCP（TLS なし、pod IP 直、port 9550）。状態を変える RPC（configure / stop / upgrade）は、サーバーごとに controller が作るトークンを呼び出しごとに検証する（§6）。status は秘密を運ばないため認証しない。
-- ゲームバイナリは agent が `https://factorio.com/get-download/{version}/headless/{linux64,linux-arm64}` から generic ephemeral volume へダウンロードする。どちらを取るかは agent 自身のアーキテクチャ（`runtime.GOARCH`）で決める（`gameLayoutFor`。amd64 は `bin/x64/factorio`、arm64 は `bin/arm64/factorio`、それ以外はエラー）。ゲームは agent のプロセスツリーで動くので、両者のアーキテクチャは一致していなければならない。
-- セーブは既存 PVC、Service はユーザー側 Helm chart が用意する。
+- ゲームバイナリは agent が `https://factorio.com/get-download/{version}/headless/{linux64,linux-arm64}` から既存の save PVC（`/var/lib/koujouo/cache`）へダウンロードする。どちらを取るかは agent 自身のアーキテクチャ（`runtime.GOARCH`）で決める（`gameLayoutFor`。amd64 は `bin/x64/factorio`、arm64 は `bin/arm64/factorio`、それ以外はエラー）。ゲームは agent のプロセスツリーで動くので、両者のアーキテクチャは一致していなければならない。
+- セーブ・agent 状態・ゲームバイナリは既存 PVC、Service はユーザー側 Helm chart が用意する。
 - API group は `koujouo.anqou.net` に修正する（現状 `koujouo.anqou.net.koujouo.anqou.net`）。
 - モジュールパスは `github.com/ushitora-anqou/koujouo`、Go 1.26.0。
 
@@ -321,7 +321,7 @@ log:
 # agent
 listenAddress: ":9550"
 saveDir: /var/lib/koujouo
-cacheDir: /opt/koujouo
+cacheDir: /var/lib/koujouo/cache
 tokenFile: /var/run/koujouo/token
 log:
   development: true
@@ -354,7 +354,7 @@ Kubernetes API conventions（`sig-architecture/api-conventions.md`）と CloudNa
 | `suspend` | `suspend`（そのまま、optional） | external-secrets の `.spec.suspend` と同じ慣習 |
 | `leaveTimeout *metav1.Duration` | `leaveTimeoutSeconds *int32`（default 60） | conventions は duration に `fooSeconds` 形式（`fooTimeoutSeconds` を推奨）を定める。CNPG も `smartShutdownTimeout *int32`。`metav1.Duration` は採用しない |
 | `saveDataPVCName` | `savePersistentVolumeClaimName`（required） | conventions「略語を使わない」。PVC は K8s API 上 `persistentVolumeClaim` であり、volume の `claimName` に対応する |
-| `ephemeralVolumeStorageClassName` | `ephemeralVolume *corev1.EphemeralVolumeSource`（optional） | CNPG の `.spec.ephemeralVolumeSource` と同じく、generic ephemeral volume のネイティブ型を直接受ける。storage class 名だけの独自サブセットより拡張性が高い。`resources.requests.storage` 未指定時は controller がデフォルト（2Gi）を補完する |
+| `ephemeralVolumeStorageClassName` | なし（ゲームバイナリも既存の save PVC に保存） | 当初は `ephemeralVolume *corev1.EphemeralVolumeSource` を採用したが、Pod 再作成でダウンロード済みのゲームが消えて再ダウンロードになるため廃止し、`/var/lib/koujouo/cache` に置く |
 | `agent.resources` | `agent.resources corev1.ResourceRequirements`（optional、値型） | CNPG の `Resources corev1.ResourceRequirements` と同一形式 |
 | `notification.discordWebhook` | `notification.discordWebhookURL *corev1.SecretKeySelector` | CNPG は URL 系フィールドを `endpointURL` と命名。`corev1.SecretKeySelector`（name + key）が secret 参照の標準形（Velero の `credential`、external-secrets の `xxxSecretRef` と同型。本 CRD では CNPG 流に接尾辞なしで「値の名前 = フィールド名」にする） |
 | `backup.endpoint` | `backup.endpointURL`（required） | CNPG `BarmanObjectStoreConfiguration.EndpointURL` と同一命名 |
@@ -402,13 +402,6 @@ type FactorioServerSpec struct {
 	// +kubebuilder:validation:Maximum=300
 	// +kubebuilder:default=60
 	LeaveTimeoutSeconds *int32 `json:"leaveTimeoutSeconds,omitempty"`
-
-	// ephemeralVolume is the generic ephemeral volume that holds the
-	// downloaded game binary. When set, it overrides the default
-	// volumeClaimTemplate. Unset fields (storage class, size) are
-	// defaulted by the controller (2Gi).
-	// +optional
-	EphemeralVolume *corev1.EphemeralVolumeSource `json:"ephemeralVolume,omitempty"`
 
 	// agent configures the agent container of the StatefulSet.
 	// +optional
@@ -610,14 +603,14 @@ StatefulSet の要点（`internal/controller/resources/statefulset.go`）:
 - `ports`: `{name: game, containerPort: 34197, protocol: UDP}` と `{name: rpc, containerPort: 9550, protocol: TCP}`
 - `livenessProbe`: 名前 `rpc`（TCP 9550）への `tcpSocket`。initialDelay 10 秒・period 20 秒・timeout 5 秒・failureThreshold 3。agent はゲーム起動前（listener を開いた時点）から RPC を提供し、drain 中も応答し続けるので、接続拒否は agent の停止を意味する。controller は接続を再試行するため initialDelay を置く
 - `automountServiceAccountToken: false`（agent は API server と話さない）
-- `volumeMounts`: `/var/lib/koujouo`（saves、spec.savePersistentVolumeClaimName）、`/opt/koujouo`（ephemeral、バイナリ）、`/var/run/koujouo`（RPC トークンの Secret、read-only）
-- `volumes`: 上の 2 つに加えて `agent-token`（`secretVolumeSource`、`secretName: <FactorioServer 名>-agent-token`、`defaultMode: 0440`。fsGroup 65532 が group で読めるようにするため）
+- `volumeMounts`: `/var/lib/koujouo`（saves、agent 状態、ゲームバイナリのキャッシュ、spec.savePersistentVolumeClaimName）、`/var/run/koujouo`（RPC トークンの Secret、read-only）
+- `volumes`: `saves`（`persistentVolumeClaim`、claimName は `spec.savePersistentVolumeClaimName`）と `agent-token`（`secretVolumeSource`、`secretName: <FactorioServer 名>-agent-token`、`defaultMode: 0440`。fsGroup 65532 が group で読めるようにするため）
 - `imagePullSecrets`: `spec.agent.imagePullSecrets` をそのまま写す（プライベートレジストリ用）
 - `terminationGracePeriodSeconds: 900`（leaveTimeout の上限 300 秒 + セーブ書き込みの待機上限 5 分 + 余裕。pod 削除時に agent が drain と保存を完結させる）
 - `securityContext`: nonroot、`seccompProfile: RuntimeDefault`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`（書き込みは volume のみ）
 - `template.annotations` に `koujouo.anqou.net/template-hash`（下記）
 
-**pod template ハッシュ**: controller が所有する pod template のフィールド（labels と spec）の sha256 を、`agent` コンテナの `image` だけ空にして計算する。`OnDelete` の StatefulSet は template の変更を動いている Pod に届けないため、controller は Pod の annotation を desired なハッシュと比べ、違えば Pod を削除する（StatefulSet が作り直す）。image を除くのは、image の変更がインプレース更新（§6）だけで反映されるべきだから: 含めると controller イメージ更新のたびにゲームが再起動する。裏返しとして、image 以外の所有フィールド（save PVC、resources、ephemeral volume、imagePullSecrets、securityContext、probe、トークン Secret の volume と mount）を変えると、ゲームが一度再起動する。トークン Secret の mount を追加したときに既存のサーバーが 1 回だけゲームを再起動するのはこのため。
+**pod template ハッシュ**: controller が所有する pod template のフィールド（labels と spec）の sha256 を、`agent` コンテナの `image` だけ空にして計算する。`OnDelete` の StatefulSet は template の変更を動いている Pod に届けないため、controller は Pod の annotation を desired なハッシュと比べ、違えば Pod を削除する（StatefulSet が作り直す）。image を除くのは、image の変更がインプレース更新（§6）だけで反映されるべきだから: 含めると controller イメージ更新のたびにゲームが再起動する。裏返しとして、image 以外の所有フィールド（save PVC、resources、imagePullSecrets、securityContext、probe、トークン Secret の volume と mount）を変えると、ゲームが一度再起動する。トークン Secret の mount を追加したときに既存のサーバーが 1 回だけゲームを再起動するのはこのため。
 
 **NetworkPolicy**（`internal/controller/resources/networkpolicy.go`）: agent の RPC はトークンで認証するが平文なので、ingress を「UDP 34197 は任意の送信元」「TCP 9550 は manager の namespace のみ」に絞る。egress は制限しない（ゲームのダウンロード、S3、Discord）。manager の namespace は Deployment の `POD_NAMESPACE`（downward API）から取り、`cmd/manager/main.go` は ServiceAccount の namespace ファイルを fallback にする。`ManagerNamespace` が空（クラスタ外で動く manager）だと NetworkPolicy を作らない: 空の namespace selector はどの送信元も許さず、manager が agent から締め出されるため。この場合 RPC は pod ネットワーク全体から到達可能になり、reconcile が警告を 1 回だけログに出す（トークンの検証は効いたままである）。NetworkPolicy は `FactorioServer` を owner とするので、削除は GC に任せ、suspend では消さない（resume で作り直す必要がない）。
 
@@ -764,7 +757,7 @@ internal/controller/
   status.go                新規  syncStatus(server, agentStatus)（phase/conditions/versions）
   resources/
     statefulset.go         新規  buildStatefulSet(server, controllerImage)（pod template ハッシュ、
-                                   liveness probe、ephemeral volume）
+                                   liveness probe、save PVC mount）
     networkpolicy.go       新規  buildNetworkPolicy(server, managerNamespace)（UDP 34197 は任意、
                                    TCP 9550 は manager namespace のみ）
 
@@ -834,7 +827,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 **agent の自己復帰**: pod 再起動時、agent は save volume の `agent-state.json`（最後に受け取った Config を保存）から復元し、controller を待たずにゲームを起動する。controller の dial が成功した時点で `configure` により最新化される。
 
-**agent upgrade**: controller は `status` の `agentVersion` と自身のビルド（`internal/version.Agent`。flake と Makefile が `-X` で git short rev を注入）を比較し、不一致なら `upgrade()` を呼ぶ。戻り値の `ByteStream` に対し、manager はイメージ内 `/kojouo/agent` を 512KiB ごとに `write` し（毎回 `WaitStreaming()` で待つ）、最後に `done(sha256)` を呼ぶ。agent は `/opt/koujouo/agent.next` に書き出し、sha256 を検証し、`syscall.Exec` で置換する。Factorio は止まらない。
+**agent upgrade**: controller は `status` の `agentVersion` と自身のビルド（`internal/version.Agent`。flake と Makefile が `-X` で git short rev を注入）を比較し、不一致なら `upgrade()` を呼ぶ。戻り値の `ByteStream` に対し、manager はイメージ内 `/kojouo/agent` を 512KiB ごとに `write` し（毎回 `WaitStreaming()` で待つ）、最後に `done(sha256)` を呼ぶ。agent は `<cacheDir>/agent.next`（既定 `/var/lib/koujouo/cache/agent.next`）に書き出し、sha256 を検証し、`syscall.Exec` で置換する。Factorio は止まらない。
 
 **configure / stop の待機と進捗**: controller は `configure()` / `stop()` の完了を待つ間、2 秒ごとに `status()` をポーリングし、phase の変化（`downloading` / `draining` / `saving`）をそのつど FactorioServer の status に反映する。agent はこれらのハンドラの先頭で `call.Go()` を呼び、処理中も `status` に応答する。待機と status のパッチは reconcile のタイムアウト（controller-runtime 既定 10 分）に縛られない（`context.WithoutCancel`）。drain は leaveTimeout のぶんだけ待つためで、上限の `leaveTimeoutSeconds: 300` でも切断されない。
 
@@ -923,7 +916,7 @@ controller のロジックを実際の API server で検証。agent は動かな
 | 3 | upgrades the agent without stopping the game | 旧イメージ（version `e2e-old`）の manager と agent が動いている状態で、`helm upgrade koujouo charts/koujouo -n koujouo-system --reuse-values --set image.tag=<managerImage の tag>` を実行し、`kubectl rollout status deployment/koujouo-controller-manager` を待つ。`OnDelete` の StatefulSet は Pod を残すので、新しい manager が旧 agent に `/kojouo/agent` をストリームし、agent が execve(2) する。検証内容: (a) upgrade 前の Pod UID と container の `restartCount` を記録し、後で同じであること（`DeletionTimestamp` が nil）、(b) `agentLogs.Done` が閉じない（コンテナが終了しない）こと、(c) upgrade 前のオフセット以降の agent ログに `Execing the new agent binary` と `Resumed the game after an agent upgrade` があり、`Started Factorio` と `Extracted the game archive` が無いこと、(d) ログ全体の `Started Factorio` が 1 回だけであること（ゲームが再起動していない）、(e) `phase == Running` かつ `currentGameVersion == 2.1.24` のままであること、(f) StatefulSet の pod template の image が `managerImage` に更新されること（将来の Pod 用に manager が image を書き換えた）。(c) は 10 分待つ |
 | 4 | moves the game to another version | `spec.gameVersion` を `2.1.25` に変更し、Running かつ `currentGameVersion == 2.1.25` になること。変更後の agent ログに `No players are online`（drain が RCON `/players online count` に成功した証拠）、`Saving map as` と `Goodbye`（graceful stop）、`Extracted the game archive`（新バージョンの取得）、`Started Factorio` と `Hosting game` があること。`No save found, creating one` が無いこと |
 | 5 | suspends the game and keeps the save volume | `spec.suspend: true` で agent が終了し、StatefulSet と Pod が削除され、`phase == Suspended`・Suspended 条件 True・`onlinePlayers == 0` になること。agent ログに `No players are online`、`Saving map as`、`Goodbye`、`Received signal, stopping the game gracefully`、`Stopped agent` があること。PVC は Bound のまま残ること。map.zip の mtime がシナリオ 2 より新しいこと（graceful stop がセーブを書き直した） |
-| 6 | resumes the game from the existing save | `spec.suspend: false` で Pod が再作成され（generic ephemeral volume は Pod と共に消えるため再ダウンロードする）、Running かつ `2.1.25` に戻ること。新 Pod の agent ログに `No save found, creating one` が無いこと。map.zip の size・mtime・sha256 がシナリオ 5 の記録と完全に一致すること |
+| 6 | resumes the game from the existing save | `spec.suspend: false` で Pod が再作成され、save PVC 上のゲームバイナリとセーブを再利用して Running かつ `2.1.25` に戻ること。新 Pod の agent ログに `Extracted the game archive` と `No save found, creating one` が無いこと。map.zip の size・mtime・sha256 がシナリオ 5 の記録と完全に一致すること |
 
 実装上の要点:
 
@@ -975,7 +968,7 @@ image の 3 job のうち `meta` と `build` は `make` を通さず `nix build`
 6. **`[JOIN]` / `[LEAVE]` の正確なログ形式**: **未検証のまま**。プレイヤー接続を要するため、unit テストのフィクスチャでしか確認していない。実運用でプレイヤーの出入りを確認し、必要なら `internal/agent/logs.go` の正規表現を調整すること。
 7. **experimental ビルドの認証付きダウンロード**: `?username=&token=` の URL 組み立ては unit テストで検証済み。実際の認証付きダウンロードは行っていない。
 8. **ゲームプロセスの異常終了**: → agent は `Agent.Fatal()` で `errUnexpectedGameExit` を報告し、`cmd/agent` が listener を閉じて非ゼロで終了する。コンテナは `restartPolicy: Always` の kubelet が再起動し、新しい agent が `agent-state.json` から復帰する（§6）。繰り返し落ちるゲームは CrashLoopBackOff になる。要求された stop は fatal 経路に入らない。README の Known limitations に記載。
-9. **過去バージョンのゲームバイナリ**: ephemeral volume に残る（約 313 MB / 版）。Pod 再作成で消える。既定 2Gi では数回のバージョン変更で埋まる。
+9. **過去バージョンのゲームバイナリ**: save PVC の `cacheDir` に残る（約 313 MB / 版）。Pod 再作成や suspend を跨いで保持されるため、save PVC の容量は実行するバージョンの数に合わせて確保する。
 10. **GitHub Actions 上での e2e**: ローカルの kind（docker 29.9.3 / kind v0.33.0）でのみ確認済み。runner 上では未実行。Docker Hub と factorio.com への外向き通信が必要。
 11. **`agent-state.json`**: save volume に最終 Config を保存するため、Discord の webhook URL と S3 の鍵が平文で入る（パーミッション 0600）。
 12. **`config/` の Kustomize マニフェストと e2e の追従**: → 解消。Kustomize のツリー（`config/`）は削除し、Helm chart `charts/koujouo` が manager の設定を ConfigMap（`koujouo-config`）として書き、Deployment の `args` を `--config /etc/koujouo/manager.yaml` だけにした。`controllerImage` は chart が自身の `image` values から書くので、`KOUJOUO_CONTROLLER_IMAGE` も `config/default/manager_metrics_patch.yaml` も不要になった。`make manifests` は CRD と manager の ClusterRole を `charts/koujouo/templates/` に直接生成し、`make lint` が `helm lint charts/koujouo` を回す。サンプルは `examples/` に移した（適用順は `examples/README.md`）。e2e（`test/e2e`）も `helm upgrade --install` で chart をデプロイし、`helm uninstall` と CRD の明示削除で後始末する（§7.3）。

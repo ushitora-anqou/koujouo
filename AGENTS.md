@@ -21,7 +21,7 @@ internal/controller/              Reconciliation
   agentupgrade.go                   Streams the agent binary to an outdated agent
   status.go                         Conditions; derives status.phase
   resources/statefulset.go          Builds the agent StatefulSet (pod template hash,
-                                    liveness probe on the RPC port, ephemeral volume)
+                                    liveness probe on the RPC port, save PVC mount)
   resources/networkpolicy.go        Builds the agent NetworkPolicy (UDP 34197 from
                                     anywhere, TCP 9550 from the manager namespace only)
   suite_test.go                     envtest setup (fakeagent_test.go: the in-process fake agent)
@@ -92,7 +92,8 @@ mounts. `status` takes no token, on purpose (see the token bullet below).
   Service and never creates or deletes the save PVC.
 - **Agent** (`/kojouo/agent`, PID 1) downloads the Factorio build of `spec.gameVersion`
   (or the latest stable release when `spec.gameVersion` is empty, which the controller
-  resolves on every reconcile) onto a generic ephemeral volume (`/opt/koujouo`), runs the game as its child process and
+  resolves on every reconcile) onto the save PersistentVolumeClaim under `cacheDir`
+  (`/var/lib/koujouo/cache`), runs the game as its child process and
   owns its lifecycle: drain over RCON, save on SIGINT, Discord notifications, hourly S3
   backups that delete the ones beyond `spec.backup.retentionCount`, and the graceful stop on
   SIGTERM. The build follows the architecture of the agent
@@ -200,8 +201,8 @@ README.md).
   `koujouo.anqou.net/template-hash`, the StatefulSet controller copies it into each Pod, and
   a Pod of another hash is deleted so that the StatefulSet recreates it. **Every owned
   template field except the image** — the save PVC name, `spec.agent.resources`, the
-  ephemeral volume, the `imagePullSecrets`, the security contexts, the probe, the token
-  Secret volume and its mount — therefore restarts the game once. An **image-only** change
+  `imagePullSecrets`, the security contexts, the probe, the token Secret volume and its
+  mount — therefore restarts the game once. An **image-only** change
   is left out of the hash and reaches the agent only through the in-place upgrade path, so it
   never restarts the game.
 - **The agent Pod carries no ServiceAccount token** (`automountServiceAccountToken: false`):

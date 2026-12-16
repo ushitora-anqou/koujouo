@@ -17,9 +17,10 @@ count only.
 
 The agent:
 
-- downloads the Factorio game binary of `spec.gameVersion` onto a generic
-  ephemeral volume, so neither the agent image nor the cluster nodes carry the
-  game binary (the image can be published to a public registry). When
+- downloads the Factorio game binary of `spec.gameVersion` onto the save
+  PersistentVolumeClaim, so neither the agent image nor the cluster nodes carry
+  the game binary (the image can be published to a public registry). The build
+  cache survives Pod replacements and suspensions with the world. When
   `spec.gameVersion` is omitted, the controller resolves the latest stable
   release from factorio.com and follows new stable releases automatically,
 - starts the game as a child process and forwards its log,
@@ -32,10 +33,11 @@ The agent:
 - replaces its own binary with `execve(2)` when the controller ships a newer one,
   without stopping the game.
 
-The save data lives on a PersistentVolumeClaim that you create yourself. The
-controller never creates or deletes it, so the world survives suspension and
-reinstallation. The game settings are read from ConfigMaps and Secrets by the
-controller and handed to the agent over RPC; they are not mounted into the Pod.
+The save data, the agent state and the downloaded game builds live on a
+PersistentVolumeClaim that you create yourself. The controller never creates
+or deletes it, so the world survives suspension and reinstallation. The game
+settings are read from ConfigMaps and Secrets by the controller and handed to
+the agent over RPC; they are not mounted into the Pod.
 The one Secret the agent Pod mounts is the controller's own RPC token,
 `<FactorioServer name>-agent-token`, read-only at `/var/run/koujouo`: the
 controller creates it for every server and keeps the token it holds. The agent
@@ -203,8 +205,8 @@ autosaves always land on the PVC whatever the file says.
 `read-data=__PATH__executable__/../../data` stays the placeholder the game
 expands next to its binary.
 
-The agent downloads Factorio 2.1.25 (about 61 MB) on the ephemeral volume,
-creates a save on the PVC and starts the game. Watch it happen:
+The agent downloads Factorio 2.1.25 (about 61 MB) onto the save
+PersistentVolumeClaim, creates a save there and starts the game. Watch it happen:
 
 ```sh
 kubectl -n koujouo get factorioserver -w
@@ -484,14 +486,13 @@ namespace stays in `ImagePullBackOff`.
   update does not replace the agent Pod: the manager streams the new agent
   binary into the running one and the game keeps running. Every other owned pod
   setting — `.spec.savePersistentVolumeClaimName`, `.spec.agent.resources`,
-  `.spec.ephemeralVolume`, `.spec.agent.imagePullSecrets` — reaches a running
-  Pod only through a new Pod. The controller deletes the agent Pod when one of
-  them changes, so **the game restarts once** while the new Pod starts and
-  downloads the game again. An image change alone does not restart it.
-- The agent keeps the game binary of every version it ran on the ephemeral
-  volume (about 313 MB each). The default volume is 2Gi; raise
-  `.spec.ephemeralVolume` after several version changes within the life of one
-  Pod.
+  `.spec.agent.imagePullSecrets` — reaches a running Pod only through a new
+  Pod. The controller deletes the agent Pod when one of them changes, so **the
+  game restarts once** while the new Pod starts and reuses the game binary on
+  the save PersistentVolumeClaim. An image change alone does not restart it.
+- The agent keeps the game binary of every version it ran on the save
+  PersistentVolumeClaim (about 313 MB each). Size the claim with room for the
+  versions you run on it.
 - The Discord notification for a player who joins or leaves relies on the
   `[JOIN]` / `[LEAVE]` lines of the Factorio log. Its format was not verified
   against a live multiplayer session; only the parsing is unit tested.

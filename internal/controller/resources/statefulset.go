@@ -25,7 +25,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -49,12 +48,9 @@ const (
 	// AgentContainerName is the name of the agent container.
 	AgentContainerName = "agent"
 
-	// SavesVolumeName mounts the existing save data PersistentVolumeClaim.
+	// SavesVolumeName mounts the existing save data PersistentVolumeClaim,
+	// which also holds the agent state and the downloaded game builds.
 	SavesVolumeName = "saves"
-
-	// GameVolumeName holds the downloaded game binary as a generic
-	// ephemeral volume.
-	GameVolumeName = "game"
 
 	// AgentTokenVolumeName mounts the Secret holding the RPC token of the
 	// agent.
@@ -62,9 +58,6 @@ const (
 
 	// SavesMountPath is where the save PersistentVolumeClaim is mounted.
 	SavesMountPath = "/var/lib/koujouo"
-
-	// GameMountPath is where the ephemeral game volume is mounted.
-	GameMountPath = "/opt/koujouo"
 
 	// AgentTokenMountPath is where the RPC token Secret is mounted, so the
 	// token file is <AgentTokenMountPath>/<AgentTokenKey>.
@@ -124,10 +117,6 @@ const (
 	// agentUID is the uid of the agent container user. It matches the
 	// nonroot user of the controller image.
 	agentUID int64 = 65532
-
-	// defaultEphemeralStorage is the size the controller defaults the
-	// game ephemeral volume to when the spec omits it.
-	defaultEphemeralStorage = "2Gi"
 )
 
 // AgentTokenSecretName returns the name of the Secret that holds the RPC
@@ -138,10 +127,9 @@ func AgentTokenSecretName(server *koujouoanqounetv1.FactorioServer) string {
 }
 
 // BuildStatefulSet returns the desired StatefulSet of server. The agent
-// runs as PID 1 with the same image as the controller; the save data is
-// mounted from the existing PersistentVolumeClaim and the game binary is
-// downloaded by the agent into a generic ephemeral volume. No Service is
-// created.
+// runs as PID 1 with the same image as the controller; the save data,
+// the agent state and the downloaded game builds live on the existing
+// PersistentVolumeClaim. No Service is created.
 func BuildStatefulSet(
 	server *koujouoanqounetv1.FactorioServer,
 	controllerImage string,
@@ -281,7 +269,6 @@ func agentContainer(server *koujouoanqounetv1.FactorioServer, controllerImage st
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: SavesVolumeName, MountPath: SavesMountPath},
-			{Name: GameVolumeName, MountPath: GameMountPath},
 			{Name: AgentTokenVolumeName, MountPath: AgentTokenMountPath, ReadOnly: true},
 		},
 		SecurityContext: &corev1.SecurityContext{
@@ -316,12 +303,6 @@ func agentVolumes(server *koujouoanqounetv1.FactorioServer) []corev1.Volume {
 			},
 		},
 		{
-			Name: GameVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Ephemeral: ephemeralVolumeSource(server.Spec.EphemeralVolume),
-			},
-		},
-		{
 			// The token Secret belongs to the controller: unlike the
 			// Secrets the spec refers to, it is delivered to the agent as a
 			// file and never over the RPC.
@@ -334,29 +315,4 @@ func agentVolumes(server *koujouoanqounetv1.FactorioServer) []corev1.Volume {
 			},
 		},
 	}
-}
-
-// ephemeralVolumeSource defaults the generic ephemeral volume source of
-// the spec: access modes default to ReadWriteOnce and the storage request
-// defaults to 2Gi when unset.
-func ephemeralVolumeSource(source *corev1.EphemeralVolumeSource) *corev1.EphemeralVolumeSource {
-	template := &corev1.PersistentVolumeClaimTemplate{}
-	if source != nil && source.VolumeClaimTemplate != nil {
-		template = source.VolumeClaimTemplate.DeepCopy()
-	}
-
-	claimSpec := &template.Spec
-	if len(claimSpec.AccessModes) == 0 {
-		claimSpec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
-	}
-
-	if claimSpec.Resources.Requests.Storage().IsZero() {
-		if claimSpec.Resources.Requests == nil {
-			claimSpec.Resources.Requests = corev1.ResourceList{}
-		}
-
-		claimSpec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(defaultEphemeralStorage)
-	}
-
-	return &corev1.EphemeralVolumeSource{VolumeClaimTemplate: template}
 }

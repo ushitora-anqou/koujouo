@@ -55,7 +55,7 @@ const defaultConfigPath = "/etc/koujouo/agent.yaml"
 const (
 	defaultListenAddress  = ":9550"
 	defaultSaveDir        = "/var/lib/koujouo"
-	defaultCacheDir       = "/opt/koujouo"
+	defaultCacheDir       = "/var/lib/koujouo/cache"
 	defaultTokenFile      = "/var/run/koujouo/token" //nolint:gosec // A path, not a credential.
 	defaultLogDevelopment = false
 	defaultLogLevel       = "info"
@@ -83,8 +83,8 @@ type agentConfig struct {
 	// SaveDir is the game write-data directory on the save volume.
 	SaveDir string `mapstructure:"saveDir"`
 
-	// CacheDir is the game binary and upgrade cache directory on the
-	// ephemeral volume.
+	// CacheDir is the game binary and upgrade cache directory on the save
+	// volume.
 	CacheDir string `mapstructure:"cacheDir"`
 
 	// TokenFile is the file holding the RPC token the controller created

@@ -168,11 +168,6 @@ func (in *FactorioServerSpec) DeepCopyInto(out *FactorioServerSpec) {
 		*out = new(int32)
 		**out = **in
 	}
-	if in.EphemeralVolume != nil {
-		in, out := &in.EphemeralVolume, &out.EphemeralVolume
-		*out = new(corev1.EphemeralVolumeSource)
-		(*in).DeepCopyInto(*out)
-	}
 	if in.Agent != nil {
 		in, out := &in.Agent, &out.Agent
 		*out = new(AgentSpec)

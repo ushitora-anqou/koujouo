@@ -53,8 +53,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Errorf("loadConfig returned saveDir %q, want %q", cfg.SaveDir, "/var/lib/koujouo")
 	}
 
-	if cfg.CacheDir != "/opt/koujouo" {
-		t.Errorf("loadConfig returned cacheDir %q, want %q", cfg.CacheDir, "/opt/koujouo")
+	if cfg.CacheDir != "/var/lib/koujouo/cache" {
+		t.Errorf("loadConfig returned cacheDir %q, want %q", cfg.CacheDir, "/var/lib/koujouo/cache")
 	}
 
 	if cfg.TokenFile != "/var/run/koujouo/token" {

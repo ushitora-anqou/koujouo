@@ -75,7 +75,6 @@ const (
 	expectedGracePeriodSeconds = 900
 	expectedGameUDPPort        = 34197
 	expectedAgentRPCPort       = 9550
-	expectedEphemeralStorage   = "2Gi"
 
 	expectedAgentLivenessDelay    = 10
 	expectedAgentLivenessPeriod   = 20
@@ -376,6 +375,33 @@ var _ = Describe("FactorioServer Controller", func() {
 			// The image pull Secrets the spec names come back as well.
 			Expect(statefulSet.Spec.Template.Spec.ImagePullSecrets).To(ConsistOf(
 				corev1.LocalObjectReference{Name: serverName + "-registry"}))
+		})
+
+		It("should remove the legacy ephemeral game volume", func() {
+			_, err := reconcileOnce(ctx, reconciler, serverName)
+			Expect(err).NotTo(HaveOccurred())
+
+			existing := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: testNamespace, Name: serverName,
+			}, existing)).To(Succeed())
+
+			existing.Spec.Template.Spec.Volumes = append(existing.Spec.Template.Spec.Volumes, corev1.Volume{
+				Name:         "game",
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			})
+			Expect(k8sClient.Update(ctx, existing)).To(Succeed())
+
+			_, err = reconcileOnce(ctx, reconciler, serverName)
+			Expect(err).NotTo(HaveOccurred())
+
+			repaired := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: testNamespace, Name: serverName,
+			}, repaired)).To(Succeed())
+			Expect(repaired.Spec.Template.Spec.Volumes).To(HaveLen(2))
+			Expect(repaired.Spec.Template.Spec.Volumes).NotTo(ContainElement(
+				HaveField("Name", "game")))
 		})
 
 		It("should configure the agent and report its status", func() {
@@ -1568,7 +1594,6 @@ func minimalServerSpec(gameVersion, pvcName string) koujouoanqounetv1.FactorioSe
 		SavePersistentVolumeClaimName: pvcName,
 		Suspend:                       false,
 		LeaveTimeoutSeconds:           nil,
-		EphemeralVolume:               nil,
 		Agent:                         nil,
 		GameConfig:                    nil,
 		Notification:                  nil,
@@ -1598,7 +1623,6 @@ func fullServerSpec(name string) koujouoanqounetv1.FactorioServerSpec {
 		SavePersistentVolumeClaimName: name + "-saves",
 		Suspend:                       false,
 		LeaveTimeoutSeconds:           new(int32(90)),
-		EphemeralVolume:               nil,
 		Agent: &koujouoanqounetv1.AgentSpec{
 			Resources: &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
@@ -1817,7 +1841,11 @@ func expectAgentStatefulSet(ctx context.Context, serverName, pvcName string) *ap
 	}
 
 	Expect(mountPaths).To(ConsistOf(
-		resources.SavesMountPath, resources.GameMountPath, resources.AgentTokenMountPath))
+		resources.SavesMountPath, resources.AgentTokenMountPath))
+
+	// The save, the agent state and the downloaded game builds share the
+	// save PVC; the pod has no ephemeral volume.
+	Expect(podSpec.Volumes).To(HaveLen(2))
 
 	savesVolume := volumeByName(podSpec.Volumes, resources.SavesVolumeName)
 	Expect(savesVolume.PersistentVolumeClaim).NotTo(BeNil())
@@ -1828,12 +1856,6 @@ func expectAgentStatefulSet(ctx context.Context, serverName, pvcName string) *ap
 	Expect(tokenVolume.Secret).NotTo(BeNil())
 	Expect(tokenVolume.Secret.SecretName).To(
 		Equal(resources.AgentTokenSecretName(fetchServer(ctx, serverName))))
-
-	gameVolume := volumeByName(podSpec.Volumes, resources.GameVolumeName)
-	Expect(gameVolume.Ephemeral).NotTo(BeNil())
-
-	storage := gameVolume.Ephemeral.VolumeClaimTemplate.Spec.Resources.Requests[corev1.ResourceStorage]
-	Expect(storage.String()).To(Equal(expectedEphemeralStorage))
 
 	owner := metav1.GetControllerOf(statefulSet)
 	Expect(owner).NotTo(BeNil())

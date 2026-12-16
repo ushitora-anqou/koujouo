@@ -24,7 +24,7 @@ import (
 
 // Fixtures of the game command line tests.
 const (
-	testBinary        = "/opt/koujouo/factorio-2.1.24/bin/x64/factorio"
+	testBinary        = "/var/lib/koujouo/cache/factorio-2.1.24/bin/x64/factorio"
 	testWhitelistPath = "/var/lib/koujouo/server-whitelist.json"
 	testRconBind      = "127.0.0.1:55555"
 
@@ -122,17 +122,17 @@ func TestGameBinaryPath(t *testing.T) {
 		{
 			name:   testArchAMD64,
 			layout: mustGameLayout(t, testArchAMD64),
-			want:   "/opt/koujouo/factorio-2.1.24/bin/x64/factorio",
+			want:   "/var/lib/koujouo/cache/factorio-2.1.24/bin/x64/factorio",
 		},
 		{
 			name:   testArchARM64,
 			layout: mustGameLayout(t, testArchARM64),
-			want:   "/opt/koujouo/factorio-2.1.24/bin/arm64/factorio",
+			want:   "/var/lib/koujouo/cache/factorio-2.1.24/bin/arm64/factorio",
 		},
 	}
 
 	for _, test := range tests {
-		got := gameBinaryPath(test.layout, "/opt/koujouo", testGameVersion)
+		got := gameBinaryPath(test.layout, "/var/lib/koujouo/cache", testGameVersion)
 		if got != test.want {
 			t.Errorf("%s: gameBinaryPath() = %q, want %q", test.name, got, test.want)
 		}

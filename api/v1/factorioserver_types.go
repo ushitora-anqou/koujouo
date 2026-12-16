@@ -66,13 +66,6 @@ type FactorioServerSpec struct {
 	// +kubebuilder:default=60
 	LeaveTimeoutSeconds *int32 `json:"leaveTimeoutSeconds,omitempty"`
 
-	// ephemeralVolume is the generic ephemeral volume that holds the
-	// downloaded game binary. When set, it overrides the default
-	// volumeClaimTemplate. Unset fields (storage class, size) are
-	// defaulted by the controller (2Gi).
-	// +optional
-	EphemeralVolume *corev1.EphemeralVolumeSource `json:"ephemeralVolume,omitempty"`
-
 	// agent configures the agent container of the StatefulSet.
 	// +optional
 	Agent *AgentSpec `json:"agent,omitempty"`
