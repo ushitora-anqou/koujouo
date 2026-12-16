@@ -1,9 +1,12 @@
 # Release workflow: build the image with Nix and publish it to GHCR, and, on a
-# v* tag, package the Helm chart and attach it to the GitHub Release.
+# v* tag, publish the Helm chart to the GitHub Pages Helm repository
+# (https://ushitora-anqou.github.io/koujouo) and to the GitHub Release of the
+# tag.
 #
 # Flow: meta (image name + final tags) -> build (matrix over the platforms,
 # native runners, per-arch tag push) -> merge (imagetools create), plus chart
-# (package the chart and publish the GitHub Release) on a v* tag.
+# (package the chart, upload it to the release of the tag and update index.yaml
+# on gh-pages) on a v* tag.
 #
 # Conventions:
 # - image: imageName and imageTag are evaluated from the flake package
@@ -27,11 +30,21 @@
 #   uses, so both produce the same archive.
 # - chart: the chart is released by the same v* tag. Its version is the tag
 #   without the `v` (v0.1.0 -> 0.1.0), the same version the image carries, and
-#   `helm package --version/--app-version` sets it without rewriting Chart.yaml.
-#   The archive is attached to the GitHub Release, which is the only place it
-#   is published: `gh` is preinstalled on the runner and needs no new action
-#   pin, and one publication path cannot leave the chart in half of the places
-#   a release is expected in. A master push publishes the image only.
+#   `helm package --version/--app-version` sets it without rewriting Chart.yaml;
+#   the package therefore stays the one `make release-chart` builds locally.
+#   chart-releaser-action (skip_packaging, package-path from .cr.yaml) then
+#   uploads dist/koujouo-<version>.tgz to the GitHub Release named `v{{ .Version }}`
+#   (the tag) and pushes index.yaml to the gh-pages branch, which GitHub Pages
+#   serves as https://ushitora-anqou.github.io/koujouo. .cr.yaml holds that
+#   release name. A master push publishes the image only.
+# - pages: the repository must serve GitHub Pages from gh-pages (Settings ->
+#   Pages -> Deploy from a branch -> gh-pages / root). The chart job creates the
+#   branch when it is missing; the source branch itself is a repository setting.
+# - chart checkout: chart-releaser commits to a gh-pages worktree and pushes it
+#   through the checkout credentials, so this job is the one place that keeps
+#   persist-credentials enabled. The others disable it.
+# - chart concurrency: the job-level group serializes the publishing, so two
+#   tags pushed at once cannot race on the gh-pages branch.
 
 name: Release image
 
@@ -260,28 +273,46 @@ jobs:
             echo "::endgroup::"
           done <<< "${TAGS}"
 
-  # ── Chart: package the chart and attach it to the GitHub Release ──────────
+  # ── Chart: publish the chart to GitHub Pages and to the tag's release ─────
   #
   # A v* tag only: a master push updates the image tags of the branch and
   # releases nothing.
   #
-  # No step may continue on failure: a release without its chart (or a chart
-  # without its release) is a broken release, and hiding the error in a warning
-  # would leave it that way while the run reports success. `needs: [meta]` puts
-  # this job beside `build` and `merge`, not after them, so a failure here can
-  # leave the image tags in GHCR without a GitHub Release, and a release naming
-  # image tags that `merge` did not create yet; either way the run is red.
+  # `make release-chart` owns the archive (the same target a local release
+  # runs), so chart-releaser packs nothing: it uploads
+  # dist/koujouo-<version>.tgz to the GitHub Release named by .cr.yaml
+  # (`v{{ .Version }}`, the tag itself) and pushes index.yaml to the gh-pages
+  # branch, which GitHub Pages serves as the Helm repository
+  # https://ushitora-anqou.github.io/koujouo. The index therefore points at
+  # the release this tag creates.
+  #
+  # No step may continue on failure: a release without its chart index (or an
+  # index without its release) is a broken release, and hiding the error in a
+  # warning would leave it that way while the run reports success.
+  # `needs: [meta]` puts this job beside `build` and `merge`, not after them,
+  # so a failure here can leave the image tags in GHCR without a GitHub
+  # Release, and a release naming image tags that `merge` did not create yet;
+  # either way the run is red.
   chart:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [meta]
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the release and upload the chart archive to it
+      contents: write # create the release, upload the chart, push gh-pages
+    # chart-releaser publishes through a Git worktree of gh-pages. One release
+    # at a time, so two tags pushed together cannot overwrite each other's
+    # index update.
+    concurrency:
+      group: chart-release-${{ github.repository }}
+      cancel-in-progress: false
     steps:
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          # This job creates the gh-pages branch and chart-releaser pushes the
+          # index through the credentials of this checkout. Keep them enabled:
+          # the other jobs of this workflow disable them.
+          persist-credentials: true
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -298,11 +329,10 @@ jobs:
       - name: Enter the Nix dev shell
         uses: nicknovitski/nix-develop@9be7cfb4b10451d3390a75dc18ad0465bed4932a # v1.2.1
 
-      # The chart version is the tag without its `v` (v0.1.0 -> 0.1.0), which
-      # is what the chart holds as its version and appVersion. metadata-action
-      # reports the image tag as the ref writes it (v0.1.0), so strip the prefix
-      # here, and refuse a version that does not carry it rather than package a
-      # chart whose version the release does not name.
+      # The chart version is the tag without its `v` (v0.1.0 -> 0.1.0).
+      # metadata-action reports the image tag as the ref writes it (v0.1.0),
+      # so strip the prefix here, and refuse a version that does not carry it
+      # rather than package a chart whose version the release does not name.
       - name: Derive the chart version from the tag
         id: chart-version
         env:
@@ -317,23 +347,60 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Lint the chart
-        run: helm lint charts/koujouo
+      - name: Configure Git
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+
+      # chart-releaser commits index.yaml to a worktree of the gh-pages branch
+      # but does not create the branch, so create an empty one when it is
+      # missing. Fetch the remote ref either way: the worktree starts from
+      # origin/gh-pages.
+      - name: Ensure the gh-pages branch exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote=origin
+          branch=gh-pages
+          if git ls-remote --exit-code --heads "${remote}" "${branch}" >/dev/null 2>&1; then
+            echo "Branch ${branch} exists"
+          else
+            empty_tree="$(git mktree </dev/null)"
+            empty_commit="$(git commit-tree "${empty_tree}" -m "Initialize ${branch}")"
+            git push "${remote}" "${empty_commit}:refs/heads/${branch}"
+            echo "Created branch ${branch}"
+          fi
+          git fetch "${remote}" "+refs/heads/${branch}:refs/remotes/${remote}/${branch}"
 
       # The same target a local release runs (`make release-chart`), so the
-      # archive attached here and the one built from a checkout are identical.
+      # archive uploaded here and the one built from a checkout are identical.
+      # It also runs `helm lint` and writes dist/koujouo-<version>.tgz, which
+      # .cr.yaml names as the package path of chart-releaser.
       - name: Package the chart
         env:
           CHART_VERSION: ${{ steps.chart-version.outputs.version }}
         run: make release-chart RELEASE_VERSION="${CHART_VERSION}"
 
-      # `gh release view` fails while the release does not exist yet: create it
-      # with the archive then, and upload into it when an earlier run made it
-      # (`--clobber` replaces an archive of the same name). The notes name the
-      # image tag as it is (`v0.1.0`) and the chart version without its `v`
-      # (`0.1.0`); the chart defaults `image.tag` to `latest`, so the install
-      # command names the image tag of the release.
-      - name: Publish the GitHub Release with the chart archive
+      # The release name comes from .cr.yaml (`v{{ .Version }}`), so the chart
+      # goes to the GitHub Release of this tag, the one the release notes
+      # below describe. skip_existing keeps a rerun of the job from failing on
+      # the release an earlier attempt made.
+      - name: Upload the chart and update the Helm repository index
+        uses: helm/chart-releaser-action@92c6b97fa9f664492a2592e0d1d80bc6bf378957 # v1.9.0
+        with:
+          # The chart-releaser binary the action downloads, pinned as well.
+          version: v1.10.1
+          config: .cr.yaml
+          skip_packaging: "true" # make release-chart packaged dist/
+          skip_existing: "true"
+        env:
+          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # chart-releaser created the release with the chart description. Replace
+      # the notes with what the release actually carries: the image of the tag
+      # and the two ways to install the chart. The chart defaults `image.tag`
+      # to `latest`, so the command names the image tag of the release.
+      - name: Name the image and the Helm repository in the release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -351,14 +418,11 @@ jobs:
               "Helm chart \`${archive}\`: version and appVersion \`${CHART_VERSION}\`, the tag without its \`v\`" \
               "" \
               '```' \
-              "helm upgrade --install koujouo ${archive} -n koujouo-system --create-namespace \\" \
-              "  --set image.tag=${IMAGE_TAG}" \
+              "helm repo add koujouo https://ushitora-anqou.github.io/koujouo" \
+              "helm repo update" \
+              "helm upgrade --install koujouo koujouo/koujouo -n koujouo-system --create-namespace \\" \
+              "  --version ${CHART_VERSION} --set image.tag=${IMAGE_TAG}" \
               '```'
           )"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists: uploading the chart archive to it"
-            gh release upload "${TAG}" dist/*.tgz --clobber
-          else
-            gh release create "${TAG}" dist/*.tgz --title "${TAG}" --notes "${notes}"
-          fi
-          echo "Published ${archive} to the release ${TAG}" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release edit "${TAG}" --title "${TAG}" --notes "${notes}"
+          echo "Published ${archive} to the release ${TAG} and https://ushitora-anqou.github.io/koujouo" | tee -a "$GITHUB_STEP_SUMMARY"

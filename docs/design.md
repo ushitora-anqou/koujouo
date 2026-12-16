@@ -806,8 +806,10 @@ test/e2e/
 
 flake.nix                   修正  §2（go2nix の manager、devShell、go2nix プラグイン、image、agent の設定ファイル）
 Makefile                    修正  §2.2（generate-capnp、build/run のパス）、§7.4（all / check-uncomitted）、release / release-image / release-chart（§7.4 のリリース workflow と同じ archive）
+.cr.yaml                    新規  chart-releaser の設定（owner / git-repo / release-name-template `v{{ .Version }}` / package-path dist）
 .github/workflows/ci.yml    新規  §7.4（make all + check-uncomitted の 1 workflow。lint.yml / test.yml を統合）
 .github/workflows/e2e.yml   新規  §7.4（make test-e2e だけを回す workflow: PR、master push、日次、手動）
+.github/workflows/release.yml 新規  §7.4（image を GHCR へ、v* tag で chart を GitHub Pages の Helm repository と GitHub Release へ）
 docs/design.md              本書
 ```
 
@@ -950,9 +952,9 @@ runner は Docker（`ubuntu-latest` / `ubuntu-26.04-arm` のどちらも）を�
 1. `meta`: `nix eval --json .#dockerImage --apply 'p: {repo = p.imageName; tag = p.imageTag;}'` でリポジトリ名を取り、`docker/metadata-action` で最終タグを決める。`master` push は `master` と `latest`、`v*` tag は `vX.Y.Z` のみ（`latest` は default branch に限るので、古い tag で `latest` が巻き戻らない）
 2. `build`: `linux/amd64`（`ubuntu-latest`）と `linux/arm64`（`ubuntu-26.04-arm`）の matrix。`nix build .#dockerImage` は runner の native system を評価するので cross も emulation も無い。各 arch は `<version>-linux-<arch>` を push し、digest を artifact で `merge` に渡す
 3. `merge`: `docker buildx imagetools create` で per-arch digest から最終タグを原子的に作る（buildx は v0.31.0 に固定。v0.31.1 以降 `imagetools create` が GHCR で壊れているため: docker/buildx#3708）。最後に `imagetools inspect` で検証する
-4. `chart`: `v*` tag のみ（`if: startsWith(github.ref, 'refs/tags/v')`、`needs: [meta]`）。`meta.outputs.version` の `v` を落として chart のバージョン（`v0.1.0` → `0.1.0`。接頭辞が無ければ失敗させる）を求め、`helm lint` のあと `make release-chart RELEASE_VERSION=<version>` を実行して `dist/koujouo-<version>.tgz` を作る。GitHub Release が無ければ `gh release create`、既にあれば `gh release upload --clobber` で archive を添付する。job は `permissions: contents: write` を持ち、失敗を握り潰す step は無い（chart の無い release は release として不完全なので run を赤にする）。`build`/`merge` の完了は待たないので、失敗すると image だけが publish された状態になりうる
+4. `chart`: `v*` tag のみ（`if: startsWith(github.ref, 'refs/tags/v')`、`needs: [meta]`）。`meta.outputs.version` の `v` を落として chart のバージョン（`v0.1.0` → `0.1.0`。接頭辞が無ければ失敗させる）を求め、`make release-chart RELEASE_VERSION=<version>` を実行して `dist/koujouo-<version>.tgz` を作る（ローカルの `make release` と同じ target・同じ archive で、`helm lint` もこの target が行う）。`.cr.yaml` で設定した chart-releaser を `skip_packaging` で `dist/` に対して実行し（`helm/chart-releaser-action` を SHA 固定、chart-releaser 本体も v1.10.1 に固定）、archive を `release-name-template`（`v{{ .Version }}`、つまり tag 自身）が指す GitHub Release にアップロードして、`index.yaml` を `gh-pages` branch に push する。GitHub Pages がその branch を `https://ushitora-anqou.github.io/koujouo` として配信する。`skip_existing` は同じ job の再実行を冪等にし、`gh release edit` が release notes を image tag と Helm repository の install 手順に書き換える（`gh release create`/`upload` は使わない）。chart-releaser-action v1.9.0 は `gh-pages` branch を作らないので、workflow が branch をまず確認し、無ければ空の branch を作って `origin/gh-pages` を fetch してから action を呼ぶ。GitHub Pages がその branch を source にすること（`Settings → Pages → Deploy from a branch`）は repository 設定で workflow からはできない。job は `permissions: contents: write` を持ち、checkout で `persist-credentials: true` を保つ（chart-releaser が gh-pages の worktree を push するため。他の job は `false` のまま）。job レベルの `concurrency` で publish を直列化し、同時に push された 2 つの tag が index を競合しないようにする。失敗を握り潰す step は無い（chart の無い release、release の無い index はいずれも壊れた release なので run を赤にする）。`build`/`merge` の完了は待たないので、失敗すると image だけが publish された状態になりうる
 
-image の 3 job のうち `meta` と `build` は `make` を通さず `nix build` を直接呼ぶが、go2nix の Nix プラグイン（§2.3）が評価に要るので dev shell に入る（`merge` は digest を Docker で束ねるだけでどちらも要らない）。`chart` も dev shell に入り、`make release-chart` を通す（ローカルの `make release` と同じ archive を作るため）。`latest` が付くのは `master` への push だけなので、`v*` tag のビルドが済んだ image をそのまま配るには `vX.Y.Z` を指す。chart は GitHub Release 以外に publish しない（GHCR の chart repository は持たない）。
+image の 3 job のうち `meta` と `build` は `make` を通さず `nix build` を直接呼ぶが、go2nix の Nix プラグイン（§2.3）が評価に要るので dev shell に入る（`merge` は digest を Docker で束ねるだけでどちらも要らない）。`chart` も dev shell に入り、`make release-chart` を通す（ローカルの `make release` と同じ archive を作るため）。`latest` が付くのは `master` への push だけなので、`v*` tag のビルドが済んだ image をそのまま配るには `vX.Y.Z` を指す。chart は GitHub Release と `gh-pages` の Helm repository（GitHub Pages）に publish し、GHCR の chart repository は持たない。
 
 ---
 

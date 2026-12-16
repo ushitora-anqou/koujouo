@@ -45,11 +45,13 @@ flake.nix                         Nix flake: dev shell, binaries and docker imag
 flake.lock                        Pinned Nix inputs (update with `nix flake update`, DO NOT hand-edit)
 .devcontainer/                    Scaffolded dev container (kind, kubebuilder, kubectl; no Nix)
 .golangci.yml                     golangci-lint config (all linters enabled)
+.cr.yaml                          chart-releaser config: the release named after the tag and
+                                  the dist package path (the chart job of release.yml)
 Makefile                          Build, test and image commands
 .github/workflows/ci.yml          CI: make all and check-uncomitted
 .github/workflows/e2e.yml         CI: make test-e2e (Kind, Docker)
 .github/workflows/release.yml     Release: multi-arch image to GHCR; on a `v*` tag the chart
-                                  `.tgz` attached to the GitHub Release
+                                  to the GitHub Pages Helm repository and its release
 PROJECT                           Kubebuilder metadata Auto-generated (DO NOT EDIT)
 ```
 
@@ -532,17 +534,28 @@ final multi-arch tags with `docker buildx imagetools create`, which needs buildx
 the flake needs go2nix's Nix plugin, which the `shellHook` exports through `NIX_CONFIG`. `merge`
 only assembles the digests with Docker and needs neither.
 
-On a `v*` tag (only: a `master` push releases no chart) a fourth job, `chart`, adds the Helm chart
-to the release: it strips the `v` of `meta.outputs.version` (`v0.1.0` → `0.1.0`), runs `helm lint`
-and `make release-chart RELEASE_VERSION=<version>`, and attaches `dist/koujouo-<version>.tgz` to
-the GitHub Release of the tag with `gh release create` (`gh release upload --clobber` when the
-release exists). The chart version and its `appVersion` are both the tag without the `v`, while
-the image keeps the `v` (the tag metadata-action reports). The job carries
-`permissions: contents: write` (the top-level `packages: write` stays as it is) and no step
-continues on failure: a release missing its chart fails the run. The image is pushed by
-`build`/`merge`, which `chart` does not wait for (`needs: [meta]`), so a failed run can leave the
-image published without a GitHub Release; the chart publishes to no other place (no GHCR chart
-repository), so the archive has a single source.
+On a `v*` tag (only: a `master` push releases no chart) a fourth job, `chart`, publishes the
+Helm chart. It strips the `v` of `meta.outputs.version` (`v0.1.0` → `0.1.0`) and runs
+`make release-chart RELEASE_VERSION=<version>`, the target a local release uses, so
+`dist/koujouo-<version>.tgz` carries the same version and `appVersion` as the archive built
+from a checkout. `helm/chart-releaser-action` (pinned by SHA; chart-releaser itself pinned to
+v1.10.1) then runs against `dist/` with `skip_packaging`: it uploads the archive to the GitHub
+Release named by `.cr.yaml` (`v{{ .Version }}`, the pushed tag) and pushes `index.yaml` to the
+`gh-pages` branch, which GitHub Pages serves as
+`https://ushitora-anqou.github.io/koujouo`. `skip_existing` keeps a rerun of the job from
+failing on the release an earlier attempt made, and `gh release edit` replaces the chart
+description chart-releaser wrote with notes naming the image tag and the Helm repository.
+
+chart-releaser-action v1.9.0 does not create the `gh-pages` branch, so the job creates an empty
+one when it is missing and fetches `origin/gh-pages` before the action runs. GitHub Pages must
+serve that branch (`Settings → Pages → Deploy from a branch`); the source branch is a
+repository setting a workflow cannot make. The job carries `permissions: contents: write`,
+keeps `persist-credentials: true` on its checkout (chart-releaser pushes the index through a
+Git worktree of the branch; every other job disables the credentials), and uses a job-level
+`concurrency` group so two tags pushed at once cannot race on the index. No step continues on
+failure: a release missing its chart, or an index missing its release, fails the run. The image
+is pushed by `build`/`merge`, which `chart` does not wait for (`needs: [meta]`), so a failed run
+can leave the image published without a release.
 
 ## CLI Commands Cheat Sheet
 
@@ -874,6 +887,12 @@ Generated code includes: status conditions (`metav1.Condition`), finalizers, own
 ### Option 1: Helm Chart
 
 ```bash
+# Install the published chart from the GitHub Pages Helm repository
+helm repo add koujouo https://ushitora-anqou.github.io/koujouo
+helm repo update
+helm upgrade --install koujouo koujouo/koujouo -n koujouo-system --create-namespace \
+  --version <chart version> --set image.tag=<tag>
+
 # Install the chart shipped in this repository
 helm upgrade --install koujouo charts/koujouo -n koujouo-system --create-namespace \
   --set image.repository=<registry>/koujouo --set image.tag=<tag>
@@ -886,8 +905,11 @@ helm upgrade --install koujouo charts/koujouo -n koujouo-system --create-namespa
 - The CRD carries `helm.sh/resource-policy: keep`, so `helm uninstall` keeps it and the
   `FactorioServer`s it holds; delete the CRD yourself once none is left
 - `helm package charts/koujouo` produces an archive for users without a checkout; `make
-  release-chart` does the same with the version from `VERSION`, and a `v*` tag attaches it to the
-  GitHub Release (see "Release Targets")
+  release-chart` does the same with the version from `VERSION`, and a `v*` tag publishes that
+  archive to the GitHub Release and the Pages Helm repository (see "Release Targets")
+- GitHub Pages must serve the `gh-pages` branch the release writes `index.yaml` to; the release
+  creates the branch, but the source branch is a repository setting (`Settings → Pages → Deploy
+  from a branch`)
 - `make lint` runs `helm lint charts/koujouo`; `make manifests` refreshes the generated parts of
   the chart
 
@@ -919,8 +941,10 @@ RELEASE_VERSION=0.1.0`. `DIST_DIR` (default `dist`) moves the output; git
 ignores it and the `*.tgz` archives.
 
 A `v*` tag release is `release.yml`, not these targets: it publishes the image
-to GHCR and attaches `dist/koujouo-<version>.tgz` to the GitHub Release, which
-needs `gh` and a token, so the targets above stop at the artifacts.
+to GHCR, and `chart-releaser-action` publishes `dist/koujouo-<version>.tgz` to
+the GitHub Release and updates `index.yaml` on the `gh-pages` branch (the Helm
+repository at https://ushitora-anqou.github.io/koujouo). Both need `gh` and a
+token for the remote, so the targets above stop at the artifacts.
 
 ## References
 

@@ -525,11 +525,29 @@ kubectl delete crd factorioservers.koujouo.anqou.net
 ### By providing a Helm Chart
 
 The chart lives in [`charts/koujouo`](charts/koujouo) and is what the
-[quick start](#to-deploy-on-the-cluster) installs. Users can install it from a
-checkout of this repository as shown there, or from the archive a release
-carries: every `v*` tag attaches `koujouo-<version>.tgz` to its GitHub Release,
-versioned after the tag without its `v` (`v0.1.0` gives `koujouo-0.1.0.tgz`,
-chart version `0.1.0`, `appVersion: 0.1.0`).
+[quick start](#to-deploy-on-the-cluster) installs. Every `v*` tag publishes it
+to the Helm repository that GitHub Pages serves from the `gh-pages` branch:
+
+```sh
+helm repo add koujouo https://ushitora-anqou.github.io/koujouo
+helm repo update
+helm upgrade --install koujouo koujouo/koujouo -n koujouo-system --create-namespace \
+  --version 0.1.0 --set image.tag=v0.1.0
+```
+
+`helm repo add` is needed once. `--version` picks the chart version, the tag
+without its `v`, and `--set image.tag` the image of the same release. The
+repository needs GitHub Pages enabled with `gh-pages` as its source (Settings
+→ Pages → Deploy from a branch): the release workflow creates the branch on
+the first `v*` tag, but the source branch is a repository setting.
+[chart-releaser](https://github.com/helm/chart-releaser) uploads the archive
+to the GitHub Release of the tag and writes the `index.yaml` the repository
+serves; its configuration is [`.cr.yaml`](.cr.yaml).
+
+The release carries the same archive, `koujouo-<version>.tgz`, with the chart
+version and `appVersion` set to the tag without its `v` (`v0.1.0` gives
+`koujouo-0.1.0.tgz`, chart version `0.1.0`, `appVersion: 0.1.0`). Install it
+directly when you do not want the repository:
 
 ```sh
 TAG=v0.1.0
@@ -577,7 +595,10 @@ it yourself:
 | a `v*` tag, for example `v0.1.0` | that tag only (`v0.1.0`), so an old tag never moves `latest` |
 
 It is one multi-arch image (`linux/amd64` and `linux/arm64`), each architecture
-built natively on its own runner. Point the chart at it:
+built natively on its own runner. A `v*` tag also publishes the Helm chart of
+that release to the Pages repository; see
+[By providing a Helm Chart](#by-providing-a-helm-chart). Point the chart at the
+image:
 
 ```sh
 helm upgrade --install koujouo charts/koujouo -n koujouo-system --create-namespace \

@@ -1,0 +1,15 @@
+# Configuration of helm/chart-releaser, which the chart job of
+# .github/workflows/release.yml runs on a v* tag.
+#
+# The release name is the tag itself (v0.1.0): chart-releaser uploads
+# koujouo-0.1.0.tgz to that GitHub Release, and the index.yaml it pushes to the
+# gh-pages branch points at the asset, which GitHub Pages serves as the Helm
+# repository https://ushitora-anqou.github.io/koujouo.
+owner: ushitora-anqou
+git-repo: koujouo
+release-name-template: "v{{ .Version }}"
+
+# The directory `make release-chart` writes the archive into. The workflow
+# packages the chart itself (the same target a local release runs), so
+# chart-releaser only uploads and indexes it.
+package-path: dist
