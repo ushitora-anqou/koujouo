@@ -5,7 +5,8 @@ metadata:
     app.kubernetes.io/name: koujouo
   name: factorioserver-sample
 spec:
-  # gameVersion pins the Factorio release to run.
+  # gameVersion pins the Factorio release to run. Omit it to use the latest
+  # stable release, which the controller follows automatically.
   gameVersion: "2.1.24"
   # Name of the existing PVC that stores the save data.
   savePersistentVolumeClaimName: factorioserver-sample-saves

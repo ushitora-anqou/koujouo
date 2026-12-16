@@ -446,14 +446,15 @@ func (r *FactorioServerReconciler) callAgentStop(
 }
 
 // buildAgentConfig assembles the full desired state of the agent from
-// the FactorioServer spec, resolving the referenced ConfigMap and Secret
-// keys.
+// the FactorioServer spec and the resolved game version, resolving the
+// referenced ConfigMap and Secret keys.
 func (r *FactorioServerReconciler) buildAgentConfig(
 	ctx context.Context,
 	server *koujouoanqounetv1.FactorioServer,
+	gameVersion string,
 ) (*agentConfig, error) {
 	config := &agentConfig{
-		gameVersion:         server.Spec.GameVersion,
+		gameVersion:         gameVersion,
 		files:               nil,
 		discordWebhookURL:   "",
 		leaveTimeoutSeconds: defaultLeaveTimeoutSeconds,

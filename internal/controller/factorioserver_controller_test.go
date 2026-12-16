@@ -1383,6 +1383,9 @@ func newTestReconciler(agent *fakeAgentServer) *controller.FactorioServerReconci
 		ManagerNamespace: testManagerNamespace,
 		ControllerImage:  testControllerImage,
 		AgentBinaryPath:  "",
+		GameVersionResolver: &stubGameVersionResolver{
+			version: testLatestGameVersion,
+		},
 		Dialer: &fakeAgentDialer{
 			agent: agent,
 		},

@@ -575,8 +575,9 @@ spec:
                 gameVersion:
                   description: |-
                     gameVersion pins the Factorio release to run, for example "2.1.24".
-                    The agent downloads the headless build of this version.
-                  pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+                    The agent downloads the headless build of this version. When unset,
+                    the controller runs the latest stable release.
+                  pattern: ^$|^[0-9]+\.[0-9]+\.[0-9]+$
                   type: string
                 leaveTimeoutSeconds:
                   default: 60
@@ -634,7 +635,6 @@ spec:
                     StatefulSet. The PersistentVolumeClaim is kept. Defaults to false.
                   type: boolean
               required:
-                - gameVersion
                 - savePersistentVolumeClaimName
               type: object
             status:

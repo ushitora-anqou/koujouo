@@ -91,7 +91,8 @@ mounts. `status` takes no token, on purpose (see the token bullet below).
   refers to and sends the full desired state on every `configure` call. It creates no
   Service and never creates or deletes the save PVC.
 - **Agent** (`/kojouo/agent`, PID 1) downloads the Factorio build of `spec.gameVersion`
-  onto a generic ephemeral volume (`/opt/koujouo`), runs the game as its child process and
+  (or the latest stable release when `spec.gameVersion` is empty, which the controller
+  resolves on every reconcile) onto a generic ephemeral volume (`/opt/koujouo`), runs the game as its child process and
   owns its lifecycle: drain over RCON, save on SIGINT, Discord notifications, hourly S3
   backups that delete the ones beyond `spec.backup.retentionCount`, and the graceful stop on
   SIGTERM. The build follows the architecture of the agent
@@ -103,7 +104,8 @@ mounts. `status` takes no token, on purpose (see the token bullet below).
 
 A running server is reconciled in this order: ensure the StatefulSet and the NetworkPolicy →
 wait for a ready agent Pod → `status` → `upgrade` when the agent reports another build than
-the manager → resolve the referenced ConfigMaps and Secrets and hash the configuration →
+the manager → resolve the game version (the explicit `spec.gameVersion`, or the latest stable
+release when it is unset) and the referenced ConfigMaps and Secrets and hash the configuration →
 `configure` when the spec generation, the game version or the configuration hash changed →
 patch the status (also with the hash just delivered) → requeue after 30s. `spec.suspend: true`
 calls `stop`, deletes the StatefulSet and keeps the PVC. A game that exits on its own ends the
@@ -149,6 +151,19 @@ README.md).
   not exist) is reported in the `ReferencedResourceMissing` condition and retried after
   `RetryInterval` (5s) with a clean return instead of a failed reconcile, whose exponential
   backoff would delay the retry by up to about 16 minutes.
+- **A server without `spec.gameVersion` follows the latest stable release**
+  (`GameVersionResolver` in `internal/controller/latestversion.go`). Once the agent is
+  reachable, every reconcile resolves `stable.headless` of
+  `https://factorio.com/api/latest-releases` (10s timeout, semver validated) and passes the
+  concrete version in the `configure` Config, so the agent and the RPC schema stay
+  unchanged. A newly published stable release changes the resolved version and the
+  configuration hash, so the next reconcile runs the existing version-change path (drain,
+  save, download, restart); an explicit `spec.gameVersion` is pinned and never queries the
+  API. A failed lookup is reported in the `GameVersionUnavailable` condition and retried
+  after `RetryInterval` (5s) without touching the running game; `observedGeneration` and
+  `observedConfigHash` stay unchanged so the retry configures once the lookup recovers.
+  The manager Pod therefore needs outbound HTTPS access to `factorio.com` for these servers.
+  The envtest suite injects a stub through `FactorioServerReconciler.GameVersionResolver`.
 - **Creating a `FactorioServer` grants reading the Secrets it names.** The spec selectors
   (`notification.discordWebhookURL`, `backup.credentials`, `downloadCredentials`) name any
   Secret of the namespace; the controller delivers the values to the agent, which writes
@@ -651,7 +666,8 @@ Tests come in three layers:
   agent Pod). The reconciler's `Dialer` is replaced by an in-process fake agent
   (`fakeagent_test.go`) that speaks real Cap'n Proto RPC over `net.Pipe` or hands out its
   capability directly; the agent binary of the upgrade tests comes from a temporary file
-  (`AgentBinaryPath`). Check `suite_test.go` for the setup.
+  (`AgentBinaryPath`), and the latest game version tests stub `GameVersionResolver`. Check
+  `suite_test.go` for the setup.
 - **E2E** (`test/e2e/`): Kind, the Nix-built image and the real game; see below.
 
 `make test` begins with `make secrets`, which scans the whole git history with gitleaks; it
@@ -685,6 +701,7 @@ code:
 | Suspension: the stop call, the StatefulSet and PVC end state, the unreachable agent (the StatefulSet stays), the unready Pod (no stop) and the stop that outlives the reconcile deadline | `factorioserver_controller_test.go`, "When suspending the server" |
 | A restarted Pod: the server turns `Pending` while the crashed agent is gone and continues with the agent that resumed the cached configuration, which needs no `configure` | `factorioserver_controller_test.go`, "When the agent crashed and the Pod restarted" |
 | A referenced ConfigMap or Secret that changes reconfigures the agent on the next reconcile (and only then), and a reference that cannot be resolved yet is retried after `RetryInterval` instead of failing the reconcile | `factorioserver_controller_test.go`, "When a referenced ConfigMap or Secret changes" and "When a spec reference cannot be resolved" |
+| A server without `spec.gameVersion` resolves `stable.headless`, follows a newly published stable release automatically, reports a failed lookup in `GameVersionUnavailable` while keeping the running version and retries after `RetryInterval`, and an explicit version bypasses the resolver | `internal/controller/latestversion_internal_test.go`, `internal/controller/gameversion_test.go`, "FactorioServer without spec.gameVersion" |
 | Long game output lines, a webhook that does not answer, an overlong stream that must still be drained | `internal/agent/logs_test.go` |
 | The default `config.ini` of a configuration without `spec.gameConfig`, and the delivered one winning | `internal/agent/config_test.go` |
 | `Shutdown` returning at its deadline while a configure holds the lock, the resume retry of a transient failure, a game that exits on its own reaching `Fatal()` and a graceful stop staying out of it | `internal/agent/agent_test.go` |

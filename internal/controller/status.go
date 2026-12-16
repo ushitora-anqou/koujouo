@@ -35,15 +35,16 @@ const (
 
 // Reasons of the conditions on the FactorioServer status.
 const (
-	reasonRunning           = "Running"
-	reasonDownloading       = "Downloading"
-	reasonDraining          = "Draining"
-	reasonSaving            = "Saving"
-	reasonSuspended         = "Suspended"
-	reasonFailed            = "Failed"
-	reasonAgentPending      = "AgentPending"
-	reasonAgentUnavailable  = "AgentUnavailable"
-	reasonReferencedMissing = "ReferencedResourceMissing"
+	reasonRunning                = "Running"
+	reasonDownloading            = "Downloading"
+	reasonDraining               = "Draining"
+	reasonSaving                 = "Saving"
+	reasonSuspended              = "Suspended"
+	reasonFailed                 = "Failed"
+	reasonAgentPending           = "AgentPending"
+	reasonAgentUnavailable       = "AgentUnavailable"
+	reasonReferencedMissing      = "ReferencedResourceMissing"
+	reasonGameVersionUnavailable = "GameVersionUnavailable"
 )
 
 // agentStatus is the state of one agent as reported by its status RPC.
@@ -91,6 +92,22 @@ func syncReferenceErrorStatus(status *koujouoanqounetv1.FactorioServerStatus, ge
 	setCondition(status, conditionReady, false, reasonReferencedMissing, message, generation)
 	setCondition(status, conditionProgressing, false, reasonReferencedMissing, message, generation)
 	setCondition(status, conditionSuspended, false, reasonReferencedMissing, message, generation)
+
+	status.Phase = derivePhase(status.Conditions)
+}
+
+// syncGameVersionErrorStatus reflects a latest game version that could not
+// be resolved. Like syncReferenceErrorStatus, it clears the Suspended
+// condition of a previous suspension, so a resumed server reports the error
+// instead of keeping the phase of the suspension.
+func syncGameVersionErrorStatus(
+	status *koujouoanqounetv1.FactorioServerStatus,
+	generation int64,
+	message string,
+) {
+	setCondition(status, conditionReady, false, reasonGameVersionUnavailable, message, generation)
+	setCondition(status, conditionProgressing, false, reasonGameVersionUnavailable, message, generation)
+	setCondition(status, conditionSuspended, false, reasonGameVersionUnavailable, message, generation)
 
 	status.Phase = derivePhase(status.Conditions)
 }

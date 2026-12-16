@@ -36,10 +36,11 @@ import (
 // users who may read the Secrets they name.
 type FactorioServerSpec struct {
 	// gameVersion pins the Factorio release to run, for example "2.1.24".
-	// The agent downloads the headless build of this version.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^[0-9]+\.[0-9]+\.[0-9]+$`
-	GameVersion string `json:"gameVersion"`
+	// The agent downloads the headless build of this version. When unset,
+	// the controller runs the latest stable release.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^$|^[0-9]+\.[0-9]+\.[0-9]+$`
+	GameVersion string `json:"gameVersion,omitempty"`
 
 	// savePersistentVolumeClaimName is the name of the existing
 	// PersistentVolumeClaim that stores the save data. It must exist

@@ -108,6 +108,11 @@ type FactorioServerReconciler struct {
 	// Dialer connects to the agent pods. Defaults to &TCPAgentDialer{}.
 	Dialer AgentDialer
 
+	// GameVersionResolver resolves the latest stable Factorio release for
+	// a FactorioServer without spec.gameVersion. Defaults to querying
+	// factorio.com.
+	GameVersionResolver GameVersionResolver
+
 	// Recorder emits events about FactorioServers. Defaults to the
 	// recorder of the manager.
 	Recorder events.EventRecorder
@@ -301,7 +306,12 @@ func (r *FactorioServerReconciler) configureAndReport(
 	reported *agentStatus,
 	token string,
 ) (ctrl.Result, error) {
-	config, err := r.buildAgentConfig(ctx, server)
+	gameVersion, err := r.resolveGameVersion(ctx, server)
+	if err != nil {
+		return r.requeueGameVersionUnavailable(ctx, log, server, err)
+	}
+
+	config, err := r.buildAgentConfig(ctx, server, gameVersion)
 	if err != nil {
 		if !errors.Is(err, errMissingReference) {
 			return ctrl.Result{}, fmt.Errorf("could not build the agent config: %w", err)
@@ -349,11 +359,40 @@ func (r *FactorioServerReconciler) requeueMissingReference(
 
 	message := fmt.Sprintf("Could not resolve the spec references: %v", referenceErr)
 
+	return r.requeueErrorStatus(ctx, server, referenceErr, message, syncReferenceErrorStatus)
+}
+
+// requeueGameVersionUnavailable reports a latest game version that cannot
+// be resolved and retries after the short retry interval, like a missing
+// reference. An already running game keeps its version.
+func (r *FactorioServerReconciler) requeueGameVersionUnavailable(
+	ctx context.Context,
+	log logr.Logger,
+	server *koujouoanqounetv1.FactorioServer,
+	versionErr error,
+) (ctrl.Result, error) {
+	log.Error(versionErr, "Could not resolve the latest game version")
+
+	message := fmt.Sprintf("Could not resolve the latest game version: %v", versionErr)
+
+	return r.requeueErrorStatus(ctx, server, versionErr, message, syncGameVersionErrorStatus)
+}
+
+// requeueErrorStatus patches the status with syncStatus and returns the
+// requeue after the retry interval. The error of a failed patch is joined
+// with cause, so the reconcile reports both.
+func (r *FactorioServerReconciler) requeueErrorStatus(
+	ctx context.Context,
+	server *koujouoanqounetv1.FactorioServer,
+	cause error,
+	message string,
+	syncStatus func(*koujouoanqounetv1.FactorioServerStatus, int64, string),
+) (ctrl.Result, error) {
 	err := r.patchStatus(ctx, server, func(status *koujouoanqounetv1.FactorioServerStatus) {
-		syncReferenceErrorStatus(status, server.Generation, message)
+		syncStatus(status, server.Generation, message)
 	})
 	if err != nil {
-		return ctrl.Result{}, errors.Join(referenceErr, err)
+		return ctrl.Result{}, errors.Join(cause, err)
 	}
 
 	return ctrl.Result{RequeueAfter: r.retryInterval()}, nil //nolint:exhaustruct_v5 // Only the retry interval is set.
@@ -373,7 +412,7 @@ func (r *FactorioServerReconciler) configureIfNeeded(
 	configHash string,
 	token string,
 ) (*agentStatus, error) {
-	if !r.needsConfigure(server, reported, configHash) {
+	if !r.needsConfigure(server, reported, config.gameVersion, configHash) {
 		return reported, nil
 	}
 
@@ -382,8 +421,8 @@ func (r *FactorioServerReconciler) configureIfNeeded(
 		return nil, err
 	}
 
-	log.Info("Configured agent", "gameVersion", server.Spec.GameVersion)
-	r.recordEvent(server, "AgentConfigured", "Sent configuration for game version "+server.Spec.GameVersion)
+	log.Info("Configured agent", "gameVersion", config.gameVersion)
+	r.recordEvent(server, "AgentConfigured", "Sent configuration for game version "+config.gameVersion)
 
 	return r.callAgentStatus(ctx, agent)
 }
@@ -526,19 +565,21 @@ func (r *FactorioServerReconciler) progressReporter(
 // keeps the game version of the configuration it applied before the download
 // or the game start failed, or when the resolved configuration differs from
 // the one delivered last. The last one covers a referenced ConfigMap or
-// Secret that changed without touching the spec: neither bumps the
+// Secret that changed without touching the spec and a newly published latest
+// release of a server without spec.gameVersion: neither bumps the
 // generation, and an agent that resumed from its cached state would otherwise
 // keep the stale values.
 func (r *FactorioServerReconciler) needsConfigure(
 	server *koujouoanqounetv1.FactorioServer,
 	reported *agentStatus,
+	gameVersion string,
 	configHash string,
 ) bool {
 	if reported.phase == rpcapi.Phase_failed {
 		return true
 	}
 
-	return reported.gameVersion != server.Spec.GameVersion ||
+	return reported.gameVersion != gameVersion ||
 		server.Status.ObservedGeneration != server.Generation ||
 		server.Status.ObservedConfigHash != configHash
 }

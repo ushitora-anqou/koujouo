@@ -268,7 +268,8 @@ func run(cfg managerConfig, setupLog logr.Logger) error {
 		Scheme:                    mgr.GetScheme(),
 		ManagerNamespace:          managerNamespace,
 		ControllerImage:           cfg.ControllerImage,
-		AgentBinaryPath:           "", // The agent binary of the controller image.
+		AgentBinaryPath:           "",  // The agent binary of the controller image.
+		GameVersionResolver:       nil, // Queries factorio.com for the latest stable release.
 		Dialer:                    &controller.TCPAgentDialer{},
 		Recorder:                  mgr.GetEventRecorder("factorioserver"),
 		PollInterval:              0,

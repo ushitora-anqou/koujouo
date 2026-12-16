@@ -350,7 +350,7 @@ Kubernetes API conventions（`sig-architecture/api-conventions.md`）と CloudNa
 
 | プラン案 | 最終案 | 根拠 |
 |---|---|---|
-| `gameVersion` | `gameVersion`（そのまま、required） | 問題なし。semver を pattern で強制 |
+| `gameVersion` | `gameVersion`（optional、empty は最新 stable） | 明示時は semver を pattern で強制。未指定時は controller が factorio.com の latest-releases API の `stable.headless` を解決し、新しい stable に自動追従する |
 | `suspend` | `suspend`（そのまま、optional） | external-secrets の `.spec.suspend` と同じ慣習 |
 | `leaveTimeout *metav1.Duration` | `leaveTimeoutSeconds *int32`（default 60） | conventions は duration に `fooSeconds` 形式（`fooTimeoutSeconds` を推奨）を定める。CNPG も `smartShutdownTimeout *int32`。`metav1.Duration` は採用しない |
 | `saveDataPVCName` | `savePersistentVolumeClaimName`（required） | conventions「略語を使わない」。PVC は K8s API 上 `persistentVolumeClaim` であり、volume の `claimName` に対応する |
@@ -374,10 +374,11 @@ Secret/ConfigMap の取得責任は controller にあり、取得した値は Ca
 // FactorioServerSpec defines the desired state of FactorioServer.
 type FactorioServerSpec struct {
 	// gameVersion pins the Factorio release to run, for example "2.1.24".
-	// The agent downloads the headless build of this version.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^[0-9]+\.[0-9]+\.[0-9]+$`
-	GameVersion string `json:"gameVersion"`
+	// The agent downloads the headless build of this version. When unset,
+	// the controller runs the latest stable release.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^$|^[0-9]+\.[0-9]+\.[0-9]+$`
+	GameVersion string `json:"gameVersion,omitempty"`
 
 	// savePersistentVolumeClaimName is the name of the existing
 	// PersistentVolumeClaim that stores the save data. It must exist
@@ -829,6 +830,8 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 **参照先が見つからないとき**: `spec.gameConfig` / `notification` / `backup` / `downloadCredentials` が指す ConfigMap・Secret・キーが無い場合、controller は `ReferencedResourceMissing` condition を patch したうえで、エラーではなく `RequeueAfter`（`RetryInterval`、既定 5 秒）を返す。エラーを返すと controller-runtime の指数バックオフで再試行が最大 16 分ほど遅れ、ユーザーが参照先を作成・修正してから反映されるまで待たされるため。判定は sentinel error（`errMissingReference`）を `errors.Is` で行い、API サーバー障害や権限不足など他の失敗は従来どおりエラーとして返す（バックオフはそのまま）。エラー自体はログに残す。
 
+**gameVersion 未指定のとき**: controller は `https://factorio.com/api/latest-releases` から `stable.headless` を取得し（10 秒タイムアウト、semver 検証）、解決した具体バージョンを `configure` で agent に渡す。agent と Cap'n Proto スキーマは変更しない。reconcile ごとに再解決するため、新しい stable が公開されると設定ハッシュと解決バージョンが変わり、既存のバージョン変更経路で drain・save・download・再起動する。取得に失敗した場合は `GameVersionUnavailable` condition を patch して `RetryInterval` で再試行し、稼働中のゲームは現在のバージョンのまま維持する（`observedGeneration` / `observedConfigHash` は更新しない）。明示した `spec.gameVersion` は固定で API に問い合わせない。manager Pod には `factorio.com` への外向き HTTPS が必要。
+
 **agent の自己復帰**: pod 再起動時、agent は save volume の `agent-state.json`（最後に受け取った Config を保存）から復元し、controller を待たずにゲームを起動する。controller の dial が成功した時点で `configure` により最新化される。
 
 **agent upgrade**: controller は `status` の `agentVersion` と自身のビルド（`internal/version.Agent`。flake と Makefile が `-X` で git short rev を注入）を比較し、不一致なら `upgrade()` を呼ぶ。戻り値の `ByteStream` に対し、manager はイメージ内 `/kojouo/agent` を 512KiB ごとに `write` し（毎回 `WaitStreaming()` で待つ）、最後に `done(sha256)` を呼ぶ。agent は `/opt/koujouo/agent.next` に書き出し、sha256 を検証し、`syscall.Exec` で置換する。Factorio は止まらない。
@@ -868,6 +871,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 | 既定 config.ini | `internal/agent/config.go` | 配信ファイルが空のときに `<saveDir>/config.ini` の `write-data` が saveDir を指すこと、配信された config.ini を上書きしないこと |
 | state 復元 | `internal/agent/config.go` | キャッシュ JSON の往復 |
 | CRD 変換/デフォルト | `api/v1` | LeaveTimeoutSeconds のデフォルト等 |
+| 最新ゲームバージョン解決 | `internal/controller/latestversion.go` | httptest で `stable.headless` の採用と失敗応答（非 200、JSON 不正、空・不正バージョン）、semver 検証を確認 |
 
 ### 7.2 integration（envtest、`make test`）
 
@@ -882,6 +886,7 @@ controller のロジックを実際の API server で検証。agent は動かな
 - suspend=true → fake agent.stop が呼ばれ、StatefulSet が削除され、PVC が残る。dial が失敗する場合は StatefulSet を消さず reconcile がエラーを返す。Pod が Ready でない場合は stop を呼ばずに削除する
 - `callAgentStop` は `context.WithoutCancel` で呼ぶため reconcile の期限では戻らない（`agentstop_internal_test.go`）。期限で戻すと、ゲームが動いたまま StatefulSet を消すことになる
 - gameVersion 変更 → configure が新しい gameVersion で呼ばれる
+- `spec.gameVersion` 未指定 → stub の最新 stable で configure され、最新が変わると自動で reconfigure、取得失敗時は `GameVersionUnavailable` condition と `RetryInterval` requeue で稼働中のバージョンを維持し、回復後に configure される。明示指定では resolver を呼ばない（`gameversion_test.go`）
 - status の反映（phase、conditions、observedGeneration）。suspend のあとに resume して agent がまだ起きていない場合、`Suspended` 条件が残らず `Pending` になる（`status_internal_test.go` と controller の "should report Pending while the resumed agent Pod is missing"）
 - ゲーム異常終了で pod が再起動している間は dial が失敗するので `Pending`（`AgentUnavailable`）になり、再起動した agent がキャッシュから復帰して Running を報告すると `configure` 無しで Running に戻る（"should continue with the agent that resumed the cached configuration"）
 - ConfigMap/Secret 参照の解決とエラー（NotFound→condition）。参照先の config.ini や webhook URL を変更すると、spec を触らなくても次の reconcile が configure を送り、`status.observedConfigHash` が変わる（"When a referenced ConfigMap or Secret changes"）。参照先が無い場合はエラーではなく `RequeueAfter`（`testRetryInterval`）を返し、作成後の reconcile で configure が届く（"When a spec reference cannot be resolved"）

@@ -58,44 +58,64 @@ func TestSyncStatusClearsSuspended(t *testing.T) {
 			reason: reasonReferencedMissing,
 			want:   koujouoanqounetv1.PhaseFailed,
 		},
+		{
+			name:   "latest game version unavailable",
+			sync:   syncGameVersionErrorStatus,
+			reason: reasonGameVersionUnavailable,
+			want:   koujouoanqounetv1.PhaseFailed,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			status := &koujouoanqounetv1.FactorioServerStatus{}
-
-			syncSuspendedStatus(status, testSuspendedGeneration)
-
-			if status.Phase != koujouoanqounetv1.PhaseSuspended {
-				t.Fatalf("phase of a suspended server = %q, want %q", status.Phase, koujouoanqounetv1.PhaseSuspended)
-			}
-
-			test.sync(status, testResumedGeneration, "message")
-
-			if status.Phase != test.want {
-				t.Errorf("phase after the report = %q, want %q", status.Phase, test.want)
-			}
-
-			if conditionIsTrue(status.Conditions, conditionSuspended) {
-				t.Errorf("the %s condition of %s is still true", conditionSuspended, test.name)
-			}
-
-			condition := meta.FindStatusCondition(status.Conditions, conditionSuspended)
-			if condition == nil {
-				t.Fatalf("the %s condition of %s is missing", conditionSuspended, test.name)
-			}
-
-			if condition.Status != metav1.ConditionFalse {
-				t.Errorf("status of the %s condition of %s = %q, want %q",
-					conditionSuspended, test.name, condition.Status, metav1.ConditionFalse)
-			}
-
-			if condition.Reason != test.reason {
-				t.Errorf("reason of the %s condition of %s = %q, want %q",
-					conditionSuspended, test.name, condition.Reason, test.reason)
-			}
+			assertSyncClearsSuspended(t, test.name, test.sync, test.reason, test.want)
 		})
+	}
+}
+
+// assertSyncClearsSuspended verifies that syncStatus drops the Suspended
+// condition of a previously suspended server and derives want.
+func assertSyncClearsSuspended(
+	t *testing.T,
+	name string,
+	syncStatus func(status *koujouoanqounetv1.FactorioServerStatus, generation int64, message string),
+	reason string,
+	want koujouoanqounetv1.FactorioServerPhase,
+) {
+	t.Helper()
+
+	status := &koujouoanqounetv1.FactorioServerStatus{}
+
+	syncSuspendedStatus(status, testSuspendedGeneration)
+
+	if status.Phase != koujouoanqounetv1.PhaseSuspended {
+		t.Fatalf("phase of a suspended server = %q, want %q", status.Phase, koujouoanqounetv1.PhaseSuspended)
+	}
+
+	syncStatus(status, testResumedGeneration, "message")
+
+	if status.Phase != want {
+		t.Errorf("phase after the report = %q, want %q", status.Phase, want)
+	}
+
+	if conditionIsTrue(status.Conditions, conditionSuspended) {
+		t.Errorf("the %s condition of %s is still true", conditionSuspended, name)
+	}
+
+	condition := meta.FindStatusCondition(status.Conditions, conditionSuspended)
+	if condition == nil {
+		t.Fatalf("the %s condition of %s is missing", conditionSuspended, name)
+	}
+
+	if condition.Status != metav1.ConditionFalse {
+		t.Errorf("status of the %s condition of %s = %q, want %q",
+			conditionSuspended, name, condition.Status, metav1.ConditionFalse)
+	}
+
+	if condition.Reason != reason {
+		t.Errorf("reason of the %s condition of %s = %q, want %q",
+			conditionSuspended, name, condition.Reason, reason)
 	}
 }

@@ -17,9 +17,11 @@ count only.
 
 The agent:
 
-- downloads the Factorio game binary of the pinned `spec.gameVersion` onto a
-  generic ephemeral volume, so neither the agent image nor the cluster nodes
-  carry the game binary (the image can be published to a public registry),
+- downloads the Factorio game binary of `spec.gameVersion` onto a generic
+  ephemeral volume, so neither the agent image nor the cluster nodes carry the
+  game binary (the image can be published to a public registry). When
+  `spec.gameVersion` is omitted, the controller resolves the latest stable
+  release from factorio.com and follows new stable releases automatically,
 - starts the game as a child process and forwards its log,
 - sends a Discord message when a player joins or leaves the game,
 - stops the game gracefully: it warns the players over RCON, waits up to
@@ -56,7 +58,9 @@ a log, an error or the status.
   a non-root user (uid 65532) and sets `fsGroup`, so the volume becomes
   writable for it.
 - The agent Pod needs outbound access to `factorio.com` to download the game
-  (about 61 MB per version).
+  (about 61 MB per version). When a `FactorioServer` omits `spec.gameVersion`,
+  the manager Pod also needs outbound HTTPS access to `factorio.com` to resolve
+  the latest stable release.
 
 ### Quick start on Kind
 
@@ -160,8 +164,9 @@ EOF
 
 **6. Create the `FactorioServer`.**
 
-The two required fields are the game version and the PVC; everything else is
-optional:
+The only required field is the PVC; everything else is optional. Set
+`gameVersion` to pin a release, or leave it out to follow the latest stable
+release from factorio.com:
 
 ```sh
 kubectl apply -n koujouo -f - <<'EOF'
@@ -170,6 +175,7 @@ kind: FactorioServer
 metadata:
   name: factorio
 spec:
+  # Omit gameVersion to use the latest stable release.
   gameVersion: "2.1.25"
   savePersistentVolumeClaimName: factorio-saves
 EOF
@@ -386,6 +392,15 @@ Set `.spec.gameVersion`. The agent warns the players, waits for them to leave
 (up to `.spec.leaveTimeoutSeconds`), saves, downloads the new release and
 starts it. While it works, the status shows `Draining`, `Saving` and
 `Downloading`.
+
+When `.spec.gameVersion` is unset, the controller resolves `stable.headless` of
+the factorio.com latest-releases API on every reconcile and follows it
+automatically: a newly published stable release drains, saves, downloads and
+restarts the game the same way. A failed lookup is reported in the
+`GameVersionUnavailable` condition and retried every few seconds while a
+running game keeps its version; the manager Pod needs outbound HTTPS access to
+`factorio.com` for these servers. Set `.spec.gameVersion` to pin a release
+instead.
 
 **Suspend a server**
 
