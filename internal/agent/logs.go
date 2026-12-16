@@ -27,14 +27,13 @@ import (
 	"github.com/go-logr/logr"
 )
 
-// playerEventKind describes a parsed player event of the game output.
-type playerEventKind string
-
-// Kinds of the parsed player events.
-const (
-	playerEventJoin  playerEventKind = "join"
-	playerEventLeave playerEventKind = "leave"
-)
+// gameEvent is one tagged game event of the Factorio console output, for
+// example a chat message, a join or a death. Factorio prints them as
+// "<date> <time> [TAG] <body>"; older logs use an elapsed-seconds prefix.
+type gameEvent struct {
+	tag  string
+	body string
+}
 
 // Names of the game output streams in the agent log.
 const (
@@ -53,49 +52,43 @@ const (
 	gameOutputQueueLength   = 64
 )
 
-// The game output formats are verified against real Factorio logs in
-// the unit tests. The expressions are unanchored because the lines
-// carry a timestamp prefix.
+// The game prints its events to stdout as tagged lines. The timestamp
+// prefix is optional so a line that starts with the tag also parses;
+// ANSI color sequences are stripped before matching because the game may
+// color the lines.
 var (
-	reJoin  = regexp.MustCompile(`\[JOIN\] (\S+) joined the game`)
-	reLeave = regexp.MustCompile(`\[LEAVE\] (\S+) left the game`)
+	reANSI      = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	reGameEvent = regexp.MustCompile(
+		`^(?:(?:(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})|\s*\d+\.\d+)\s+)?\[([A-Z][A-Z0-9-]*)\] (.+)$`)
 )
+
+// parseGameEvent extracts the game event of one output line. It reports
+// ok == false for every other line.
+func parseGameEvent(line string) (gameEvent, bool) {
+	line = reANSI.ReplaceAllString(line, "")
+
+	match := reGameEvent.FindStringSubmatch(line)
+	if match == nil {
+		return gameEvent{tag: "", body: ""}, false
+	}
+
+	return gameEvent{tag: match[1], body: match[2]}, true
+}
 
 // gameOutputNotification is one Discord message the output reader
 // queued for the notification sender.
 type gameOutputNotification struct {
-	player  string
+	tag     string
 	message string
 }
 
-// parsePlayerEvent extracts the player event of one game output line.
-// It reports ok == false for every other line.
-func parsePlayerEvent(line string) (playerEventKind, string, bool) {
-	if match := reJoin.FindStringSubmatch(line); match != nil {
-		return playerEventJoin, match[1], true
-	}
-
-	if match := reLeave.FindStringSubmatch(line); match != nil {
-		return playerEventLeave, match[1], true
-	}
-
-	return "", "", false
-}
-
-// notificationOfPlayerEvent returns the Discord message of an event.
-func notificationOfPlayerEvent(kind playerEventKind, player string) string {
-	if kind == playerEventJoin {
-		return player + " joined the game"
-	}
-
-	return player + " left the game"
-}
-
 // copyGameOutput reads the game output line by line, mirrors it to the
-// agent log and forwards player events to the notifier. The notifier is
-// looked up for every event, so a configuration that changes only the
-// webhook applies to the running game. The function returns when the
-// stream ends, which happens when the game process exits.
+// agent log and forwards tagged game events (chat, joins, leaves,
+// deaths and the other chat-like game messages) to the notifier. The
+// notifier is looked up for every event, so a configuration that
+// changes only the webhook applies to the running game. The function
+// returns when the stream ends, which happens when the game process
+// exits.
 //
 // Reading never waits for the webhook and never stops before the end of
 // the stream: a game that cannot write to a full output pipe stops
@@ -126,17 +119,17 @@ func copyGameOutput(
 
 		log.Info("Factorio output", "stream", stream, "line", line)
 
-		kind, player, ok := parsePlayerEvent(line)
+		event, ok := parseGameEvent(line)
 		if !ok {
 			continue
 		}
 
 		select {
-		case events <- gameOutputNotification{player: player, message: notificationOfPlayerEvent(kind, player)}:
+		case events <- gameOutputNotification{tag: event.tag, message: event.body}:
 		default:
 			// A slow or broken webhook must not hold the game output,
 			// so the reader drops the notification instead.
-			log.Info("Dropped a Discord notification", "player", player, "queue", gameOutputQueueLength)
+			log.Info("Dropped a Discord notification", "tag", event.tag, "queue", gameOutputQueueLength)
 		}
 	}
 
@@ -157,7 +150,7 @@ func copyGameOutput(
 	sender.Wait()
 }
 
-// sendGameOutputNotifications posts the queued player events until the
+// sendGameOutputNotifications posts the queued game events until the
 // queue is closed.
 func sendGameOutputNotifications(
 	ctx context.Context,
@@ -168,7 +161,7 @@ func sendGameOutputNotifications(
 	for event := range events {
 		err := notifier().Send(ctx, event.message)
 		if err != nil {
-			log.Error(err, "Could not notify Discord", "player", event.player)
+			log.Error(err, "Could not notify Discord", "tag", event.tag)
 		}
 	}
 }

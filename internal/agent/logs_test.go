@@ -32,35 +32,48 @@ import (
 // or a webhook that stopped responding.
 const gameOutputTestTimeout = 5 * time.Second
 
-// TestParsePlayerEvent verifies the game output parser against real
-// Factorio log lines.
-func TestParsePlayerEvent(t *testing.T) {
+// TestParseGameEvent verifies the game output parser against real
+// Factorio log lines and the lines it must ignore.
+func TestParseGameEvent(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		line   string
-		kind   playerEventKind
-		player string
-		ok     bool
+		line string
+		tag  string
+		body string
+		ok   bool
 	}{
-		{line: "  2.222 [JOIN] anqou joined the game", kind: playerEventJoin, player: testPlayerAnqou, ok: true},
-		{line: "2022-02-01 15:31:19 [JOIN] kofuk joined the game", kind: playerEventJoin, player: testPlayerKofuk, ok: true},
-		{line: "  3.500 [LEAVE] anqou left the game", kind: playerEventLeave, player: testPlayerAnqou, ok: true},
-		{line: "2022-02-01 15:40:02 [LEAVE] kofuk left the game", kind: playerEventLeave, player: testPlayerKofuk, ok: true},
-		{line: "  0.000 Info ServerMultiplayerManager.cpp: 0",
-			kind: "", player: "", ok: false},
-		{line: "  1.000 [CHAT] anqou: hello", kind: "", player: "", ok: false},
-		{line: "  4.000 [LEAVE] kofuk left the game (map view)", kind: playerEventLeave, player: testPlayerKofuk, ok: true},
-		{line: "garbage without any tag", kind: "", player: "", ok: false},
-		{line: "", kind: "", player: "", ok: false},
+		{line: "  2.222 [JOIN] anqou joined the game", tag: "JOIN", body: "anqou joined the game", ok: true},
+		{line: "2022-02-01 15:31:19 [JOIN] kofuk joined the game", tag: "JOIN", body: "kofuk joined the game", ok: true},
+		{line: "  3.500 [LEAVE] anqou left the game", tag: testTagLeave, body: "anqou left the game", ok: true},
+		{line: "2022-02-01 15:40:02 [LEAVE] kofuk left the game", tag: testTagLeave, body: "kofuk left the game", ok: true},
+		{
+			line: "  4.000 [LEAVE] kofuk left the game (map view)",
+			tag:  testTagLeave,
+			body: "kofuk left the game (map view)",
+			ok:   true,
+		},
+		{line: "2026-08-02 14:02:48 [CHAT] anqou: hello", tag: "CHAT", body: "anqou: hello", ok: true},
+		{
+			line: "2026-08-02 14:03:02 [DEATH] kofuk was killed by small-biter",
+			tag:  "DEATH",
+			body: "kofuk was killed by small-biter",
+			ok:   true,
+		},
+		{line: "2026-08-02 14:03:08 [SHOUT] kofuk: watch out", tag: "SHOUT", body: "kofuk: watch out", ok: true},
+		{line: "\x1b[32m2026-08-02 14:02:48 [CHAT] anqou: hello\x1b[0m", tag: "CHAT", body: "anqou: hello", ok: true},
+		{line: "  0.000 Info ServerMultiplayerManager.cpp: 0", tag: "", body: "", ok: false},
+		{line: "  0.578 Info Foo.cpp:808: updateTick [WARNING] not an event", tag: "", body: "", ok: false},
+		{line: "garbage without any tag", tag: "", body: "", ok: false},
+		{line: "", tag: "", body: "", ok: false},
 	}
 
 	for _, test := range tests {
-		kind, player, ok := parsePlayerEvent(test.line)
+		event, ok := parseGameEvent(test.line)
 
-		if kind != test.kind || player != test.player || ok != test.ok {
-			t.Errorf("parsePlayerEvent(%q) = (%q, %q, %v), want (%q, %q, %v)",
-				test.line, kind, player, ok, test.kind, test.player, test.ok)
+		if event.tag != test.tag || event.body != test.body || ok != test.ok {
+			t.Errorf("parseGameEvent(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				test.line, event.tag, event.body, ok, test.tag, test.body, test.ok)
 		}
 	}
 }
@@ -68,28 +81,19 @@ func TestParsePlayerEvent(t *testing.T) {
 // testPlayerAnqou is the other player name of the log fixtures.
 const testPlayerAnqou = "anqou"
 
+// testTagLeave is the tag of a leave event in the log parser tests.
+const testTagLeave = "LEAVE"
+
 // gameOutputFixture holds the log lines the output reader test feeds.
 const gameOutputFixture = "  0.000 Info ServerMultiplayerManager.cpp: 0\n" +
-	"  2.222 [JOIN] anqou joined the game\n" +
-	"  5.000 [LEAVE] anqou left the game\n"
+	"2026-08-02 14:02:31 [JOIN] anqou joined the game\n" +
+	"2026-08-02 14:02:48 [CHAT] anqou: hello\n" +
+	"2026-08-02 14:03:02 [DEATH] kofuk was killed by small-biter\n" +
+	"2026-08-02 14:03:08 [SHOUT] kofuk: watch out\n" +
+	"  5.000 [LEAVE] " + testPlayerAnqou + " left the game\n"
 
-// TestNotificationOfPlayerEvent verifies the Discord messages of the
-// player events.
-func TestNotificationOfPlayerEvent(t *testing.T) {
-	t.Parallel()
-
-	if got, want := notificationOfPlayerEvent(playerEventJoin, testPlayerAnqou), "anqou joined the game"; got != want {
-		t.Errorf("notificationOfPlayerEvent(join) = %q, want %q", got, want)
-	}
-
-	want := testPlayerKofuk + " left the game"
-	if got := notificationOfPlayerEvent(playerEventLeave, testPlayerKofuk); got != want {
-		t.Errorf("notificationOfPlayerEvent(leave) = %q, want %q", got, want)
-	}
-}
-
-// TestCopyGameOutput notifies the player events of a game output
-// stream.
+// TestCopyGameOutput notifies every tagged game event of a game output
+// stream, including chat and death messages.
 func TestCopyGameOutput(t *testing.T) {
 	t.Parallel()
 
@@ -102,6 +106,9 @@ func TestCopyGameOutput(t *testing.T) {
 		func() *notifier { return notify })
 
 	assertNotification(t, requests, discordMessage("anqou joined the game"))
+	assertNotification(t, requests, discordMessage("anqou: hello"))
+	assertNotification(t, requests, discordMessage(testPlayerKofuk+" was killed by small-biter"))
+	assertNotification(t, requests, discordMessage(testPlayerKofuk+": watch out"))
 	assertNotification(t, requests, discordMessage("anqou left the game"))
 
 	select {
