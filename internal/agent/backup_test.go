@@ -503,7 +503,7 @@ func TestIsBackupKey(t *testing.T) {
 		{key: "factorio-map-20261123-131000.tmp.zip", want: false},
 		{key: "factorio-map-not-a-date.zip", want: false},
 		{key: "factorio-map-20261123-131000.tar", want: false},
-		{key: "factorio-save-20261123-131000.zip", want: false},
+		{key: "factorio-save-20261123-000000.zip", want: false},
 		{key: "20261123-131000.zip", want: false},
 		{key: "", want: false},
 	}

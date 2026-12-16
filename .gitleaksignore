@@ -1,0 +1,4 @@
+# False positives: generic-api-key matches the date-shaped test key in
+# TestIsBackupKey. The commits below introduced and copied the feature branch.
+3bff063511c4d8d67d06e2dc215fbe54120dd4fa:internal/agent/backup_test.go:generic-api-key:506
+ae5af4c894dc925c8531d6ad17adb37cfd6d3e26:internal/agent/backup_test.go:generic-api-key:506
