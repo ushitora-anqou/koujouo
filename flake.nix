@@ -96,6 +96,15 @@
         # load it with `--option plugin-files` outside the dev shell.
         go2nix-nix-plugin = nixPlugin;
 
+        # The Nix release the go2nix Nix plugin is built against
+        # (`nixVersions.nix_2_34`): the plugin's ABI must match the evaluator
+        # that loads it, and another release segfaults. Evaluate it through the
+        # plain `import nixpkgs` go2nix uses, not `legacyPackages`, which
+        # applies overlays on top of it. The devShell puts this Nix on PATH as
+        # `nix`, and the Makefile runs the image builds with it when the
+        # caller's `nix` is another release.
+        nix_2_34 = (import nixpkgs {inherit system;}).nixVersions.nix_2_34;
+
         # Configuration of the agent, which the agent reads from its default
         # path in the image. The manager takes its configuration from a
         # ConfigMap the deployment mounts at /etc/koujouo/manager.yaml
@@ -188,7 +197,12 @@
               kubernetes-controller-tools
               capnproto
             ]
-            ++ [inputs.self.packages.${system}.go2nix-nix-plugin];
+            ++ [
+              # The Nix the go2nix plugin is built against, so that `nix`
+              # inside the shell loads the plugin with a matching ABI.
+              inputs.self.packages.${system}.nix_2_34
+              inputs.self.packages.${system}.go2nix-nix-plugin
+            ];
           shellHook = ''
             # A lockfile-free go2nix build resolves the module hashes from
             # go.sum with `builtins.resolveGoPackages`, which the Nix plugin of

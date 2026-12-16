@@ -203,7 +203,7 @@ run: manifests generate fmt ## Run a controller from your host.
 # least `git add`) your changes before building the image.
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager via Nix.
-	nix build --option plugin-files "$$(nix build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" -o result .#dockerImage
+	nix="$(NIX_2_34)"; "$$nix" build --option plugin-files "$$("$$nix" build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" -o result .#dockerImage
 	$(CONTAINER_TOOL) load --input ./result
 	$(CONTAINER_TOOL) tag $(IMAGE_NAME):latest ${IMG}
 
@@ -215,7 +215,7 @@ docker-build: ## Build docker image with the manager via Nix.
 # `result-e2e-old` is ignored by git through the `result-*` rule of .gitignore.
 .PHONY: docker-build-e2e-old
 docker-build-e2e-old: ## Build the docker image of a previous build for the e2e agent upgrade.
-	nix build --option plugin-files "$$(nix build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" -o result-e2e-old .#dockerImageE2EOld
+	nix="$(NIX_2_34)"; "$$nix" build --option plugin-files "$$("$$nix" build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" -o result-e2e-old .#dockerImageE2EOld
 	$(CONTAINER_TOOL) load --input ./result-e2e-old
 	$(CONTAINER_TOOL) tag $(IMAGE_NAME):latest ${IMG}
 
@@ -273,6 +273,13 @@ CONTROLLER_GEN ?= controller-gen
 ENVTEST ?= setup-envtest
 GOLANGCI_LINT ?= golangci-lint
 GITLEAKS ?= gitleaks
+
+# The go2nix Nix plugin is built against nixpkgs' nixVersions.nix_2_34 (2.34.9)
+# and needs an evaluator of that exact ABI: another release segfaults when the
+# plugin runs. The devShell puts that Nix on PATH as `nix`; resolving it from
+# the flake output also covers runs outside the dev shell.
+NIX ?= nix
+NIX_2_34 ?= $(shell "$(NIX)" build --no-link --print-out-paths ".#nix_2_34^out")/bin/nix
 
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \

@@ -246,11 +246,11 @@ manager = goEnv.buildGoApplication {
 
 **lockfile を持たない**: `goLock` を渡さないので、モジュールのハッシュは評価時に `go.sum` から導出される（結果は `$XDG_CACHE_HOME/go2nix/nar/` にキャッシュされる）。`go.mod` / `go.sum` だけを更新する PR（Dependabot）がそのままビルドでき、`vendorHash` のような手動更新は不要になる。`go2nix.toml` を置くと `go get` のたびに再生成が必要で、忘れるとビルドが落ちるため採用しない。
 
-**Nix プラグインが必要**: lockfile 無しのビルドは、評価時に `builtins.resolveGoPackages`（go2nix の Nix プラグインが提供）を呼んで `go list` を回す。プラグインは Nix 2.34 でビルドされ、読み込む Nix と ABI が一致している必要がある。
+**Nix プラグインが必要**: lockfile 無しのビルドは、評価時に `builtins.resolveGoPackages`（go2nix の Nix プラグインが提供）を呼んで `go list` を回す。プラグインは nixpkgs の `nixVersions.nix_2_34`（2.34.9）でビルドされ、読み込む Nix と ABI が一致している必要がある（別リリースではプラグイン実行時にセグフォルトする）。
 
-- flake は `packages.<system>.go2nix-nix-plugin` として公開する（Makefile と CI がパスを取得する）
-- devShell の `shellHook` は `NIX_CONFIG` に `plugin-files = <plugin>` を追記する（既存の `NIX_CONFIG` は保持）。`nix develop` 内の `nix build .#manager` / `.#dockerImage` はそのまま動く
-- devShell 外では `nix build --option plugin-files "$(nix build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" .#manager`。`make docker-build` はこのオプションを自前で渡すので外でも動く
+- flake は `packages.<system>.go2nix-nix-plugin`（プラグイン）と `packages.<system>.nix_2_34`（プラグインがビルドされた Nix）を公開する（Makefile と CI がパスを取得する）。`nix_2_34` は go2nix と同じ `import nixpkgs { inherit system; }` から取り、`legacyPackages` の overlay を避けてプラグインのビルド時と同じ derivation にする
+- devShell の `shellHook` は `NIX_CONFIG` に `plugin-files = <plugin>` を追記する（既存の `NIX_CONFIG` は保持）。devShell は `nix_2_34` も含み `nix` が 2.34.9 になるため、`nix develop` 内の `nix build .#manager` / `.#dockerImage` はそのまま動く
+- devShell 外では `nix build --option plugin-files "$(nix build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" .#manager`。`make docker-build` はこのオプションを自前で渡し、実行する Nix も `.#nix_2_34` から取得するので、呼び出し元の `nix` のバージョンに関係なく動く
 - プラグインが無いと評価は `error: attribute 'resolveGoPackages' missing` で止まる
 
 評価は `go list` を実行するため、モジュールが `GOMODCACHE` に無ければ `GOPROXY` に到達する（`go mod download` を先に流しておけば良い）。

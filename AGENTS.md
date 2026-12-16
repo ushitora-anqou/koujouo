@@ -250,7 +250,7 @@ the exception: they run as `go tool <name>`, never installed):
 
 ```bash
 nix develop   # go, golangci-lint, gitleaks, kubebuilder, kind, kubectl, helm,
-              # yq, setup-envtest, controller-gen, capnp
+              # yq, setup-envtest, controller-gen, capnp, nix (2.34.9)
 ```
 
 - `controller-gen` is provided by the nixpkgs `kubernetes-controller-tools` package
@@ -285,13 +285,17 @@ have to be regenerated on every bump and would fail the build until someone does
 
 **go2nix's builder needs its Nix plugin.** The evaluator must provide
 `builtins.resolveGoPackages`, which `libgo2nix_plugin.so` registers:
+- the plugin is built against nixpkgs' `nixVersions.nix_2_34` (2.34.9) and needs an evaluator
+  of that exact ABI; another release (2.35, for example) segfaults when the plugin runs. The
+  dev shell puts that Nix on `PATH` as `nix`, and the flake exposes it as `nix_2_34`
 - inside the dev shell nothing to do: the `shellHook` appends `plugin-files = <plugin>` to
   `NIX_CONFIG`, so `nix build .#manager`, `nix build .#dockerImage` and `make docker-build` just
   work there
 - outside of it, load the plugin per command:
   `nix build --option plugin-files "$(nix build --no-link --print-out-paths .#go2nix-nix-plugin)/lib/nix/plugins/libgo2nix_plugin.so" .#manager`
-  (`make docker-build` passes the option itself, so it works outside the dev shell too). Without
-  the plugin evaluation stops at `error: attribute 'resolveGoPackages' missing`
+  (`make docker-build` passes the option itself and runs the flake's `nix_2_34`, so it works
+  outside the dev shell too). Without the plugin evaluation stops at
+  `error: attribute 'resolveGoPackages' missing`
 
 **The flake source only contains git-tracked files.** Commit (or at least
 `git add`) your changes before building the manager or the docker image,
@@ -460,7 +464,9 @@ The action pins upstream Nix 2.34.9 with `install_url` (the installer of that
 release) and `install_sha256` (the published hash of the installer), because the
 go2nix Nix plugin is built against nixpkgs' Nix 2.34.9 and needs that exact
 ABI. Keep the pinned version in step with `nixVersions.nix_2_34` of the nixpkgs
-input in `flake.lock`.
+input in `flake.lock`. The dev shell provides the same Nix locally, and
+`make docker-build` runs the flake's `nix_2_34` output, so the host `nix` may
+be another release.
 
 There are two CI workflows. `ci.yml` runs the gate a commit has to pass, `make all` plus
 `make check-uncomitted`; `e2e.yml` runs the Kind end-to-end suite, `make test-e2e`, on its own,

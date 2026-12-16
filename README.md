@@ -629,9 +629,11 @@ The Nix flake only sees git-tracked files. Run `git add` on your changes
 before `nix build .#manager` or `make docker-build`. The Go binaries are
 built with [go2nix](https://github.com/numtide/go2nix) without a lockfile:
 the module hashes come from `go.sum`, so a change of `go.mod`/`go.sum`
-needs no hash update. Its Nix plugin is loaded by the dev shell, so
+needs no hash update. Its Nix plugin needs Nix 2.34.9
+(`nixVersions.nix_2_34`), which the dev shell provides as `nix`, so
 `nix build .#manager` works there; outside of it pass `--option plugin-files`
-as described in [AGENTS.md](AGENTS.md) (`make docker-build` does it for you).
+as described in [AGENTS.md](AGENTS.md) (`make docker-build` supplies the
+option and selects Nix 2.34.9 from the flake for you).
 
 The design notes live in [docs/design.md](docs/design.md).
 
