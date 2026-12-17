@@ -236,12 +236,13 @@ README.md).
 - **The agent serves a TCP liveness probe on the RPC port 9550**: it listens before the game
   starts and stays up during a drain, so a refused connection means a stuck agent. Three
   failures in a row make the kubelet restart the container.
-- **The chart's defaults are installable**: `image.tag: latest` (the release pushes
-  `master`, `latest` and the `v*` tags), `config.leaderElection: true` together with
-  `deploymentStrategy: RollingUpdate`, so exactly one of the two manager Pods of a rollout
-  reconciles. `imagePullSecrets` holds the Secrets of the manager Pod and
-  `spec.agent.imagePullSecrets` the ones of the agent Pods: an image in a private registry
-  needs **both**.
+- **The chart's defaults are installable**: `image.tag` is empty by default and `_helpers.tpl`
+  resolves it to `v` plus `Chart.appVersion` — the image tag of the chart's own release
+  (`v0.2.1` for `appVersion: 0.2.1`), rather than `latest` or `master`, which follow the
+  branch; `config.leaderElection: true` together with `deploymentStrategy: RollingUpdate`,
+  so exactly one of the two manager Pods of a rollout reconciles. `imagePullSecrets` holds
+  the Secrets of the manager Pod and `spec.agent.imagePullSecrets` the ones of the agent
+  Pods: an image in a private registry needs **both**.
 - **`leaveTimeoutSeconds: 0` waits for nobody** and sends SIGINT at once. Only a
   `FactorioServer` without the field gets the default of 60 seconds; the CRD default keeps
   the minimum at 0.

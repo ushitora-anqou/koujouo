@@ -17,11 +17,10 @@ image:
   # /kojouo/agent. The chart passes the same image to the manager's
   # controllerImage, so the agent StatefulSets run it as well.
   repository: ghcr.io/ushitora-anqou/koujouo
-  # The tag the release workflow pushes. Empty falls back to
-  # Chart.appVersion, which the registry does not hold: the release pushes
-  # only `master`, `latest` and the `v*` tags, so an empty tag leaves the
-  # manager in ImagePullBackOff.
-  tag: latest
+  # The image tag. Empty uses the image of the chart's own release: `v`
+  # plus Chart.appVersion (`v0.2.1` for appVersion 0.2.1), the tag a `v*`
+  # release pushes. `latest` follows `master` and may not match the chart.
+  tag: ""
   pullPolicy: IfNotPresent
 
 # Secrets the kubelet uses to pull the image of the manager Pod, as a list

@@ -586,11 +586,13 @@ helm upgrade --install koujouo "koujouo-${VERSION}.tgz" -n koujouo-system --crea
 ```
 
 The release keeps the `v` on the image tag (`ghcr.io/ushitora-anqou/koujouo:v0.1.0`)
-while the chart carries the version without it, so `--set image.tag=${TAG}` runs
-the image of the release. The chart defaults `image.tag` to `latest`, the image
-of `master`, and Helm only falls back to the `appVersion` when the tag is empty.
-Override `image.repository` as well when you pull the image from your own
-registry (see [By pulling the published image](#by-pulling-the-published-image)).
+while the chart carries the version without it. The chart defaults `image.tag`
+to the image of its own release, the `v` plus `appVersion` (`v0.2.1` for
+`appVersion: 0.2.1`), so `--set image.tag=${TAG}` only names that image
+explicitly; leaving the tag empty runs the image built for the chart's release
+instead of `latest`, the image of `master`. Override `image.repository` as well
+when you pull the image from your own registry (see
+[By pulling the published image](#by-pulling-the-published-image)).
 
 To build the same archive from a checkout, package it yourself:
 

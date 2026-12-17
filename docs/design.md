@@ -334,7 +334,7 @@ log:
 
 chart の既定値（`charts/koujouo/values.yaml`）のうち、インストールが成立するために効いているもの:
 
-- `image.tag: latest`。release workflow が push するのは `master`・`latest`・`v*` だけで `Chart.appVersion` のタグは存在しないため、空だと manager が `ImagePullBackOff` になる
+- `image.tag` は空を既定とし、`_helpers.tpl` が `v` + `Chart.appVersion` に解決する。`v*` tag のリリースの image（`vX.Y.Z`）と chart の `appVersion`（`v` を落とした `X.Y.Z`）が対応し、chart の既定は自身のリリースの image になる（`master`・`latest` はブランチ追従なので既定にしない）。`Chart.yaml` の version / appVersion は最新リリースの 0.2.1 に合わせる
 - `config.leaderElection: true` と `deploymentStrategy: RollingUpdate` の組み合わせ。rolling update 中は新旧 2 つの manager Pod が同時に動くので、leader election で reconcile する manager を 1 つに保つ
 - `imagePullSecrets: []`（manager Pod 用）と `spec.agent.imagePullSecrets`（agent Pod 用）。プライベートレジストリでは両方要る: chart は前者しか設定できない
 - Deployment は `POD_NAMESPACE` を downward API で受け取る。これが agent NetworkPolicy の唯一の送信元（§3.3）
@@ -792,7 +792,7 @@ internal/agent/
   rcon.go                  新規  gorcon の薄ラッパ（PlayersOnline/Chat）
 
 charts/koujouo/
-  Chart.yaml               新規  apiVersion v2 / type application / version 0.1.0 / appVersion "0.0.1"
+  Chart.yaml               新規  apiVersion v2 / type application / version 0.2.1 / appVersion "0.2.1"
   values.yaml              新規  image・manager の設定・securityContext・ServiceMonitor・NetworkPolicy
   templates/               新規  Deployment・ConfigMap・ServiceAccount・RBAC・metrics Service など
   templates/koujouo.anqou.net_factorioservers.yaml  自動  make manifests（CRD）

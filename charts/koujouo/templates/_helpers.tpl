@@ -64,8 +64,11 @@ Create the name of the service account to use
 
 {{/*
 The manager image. The Deployment runs it and the manager configuration passes
-it to the agent StatefulSets as controllerImage, so both use this helper.
+it to the agent StatefulSets as controllerImage, so both use this helper. An
+empty image.tag selects the image of the chart's own release: the `v` prefix
+plus Chart.appVersion, which the release workflow sets to the `v*` tag without
+its `v`.
 */}}
 {{- define "koujouo.image" -}}
-{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default (printf "v%s" .Chart.AppVersion)) }}
 {{- end }}

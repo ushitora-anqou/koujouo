@@ -399,7 +399,8 @@ jobs:
       # chart-releaser created the release with the chart description. Replace
       # the notes with what the release actually carries: the image of the tag
       # and the two ways to install the chart. The chart defaults `image.tag`
-      # to `latest`, so the command names the image tag of the release.
+      # to the image of its own release (`v` plus `appVersion`), and the
+      # command names that tag explicitly.
       - name: Name the image and the Helm repository in the release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
