@@ -24,8 +24,7 @@ The agent:
   `spec.gameVersion` is omitted, the controller resolves the latest stable
   release from factorio.com and follows new stable releases automatically,
 - starts the game as a child process and forwards its log,
-- relays game chat and game events to a Discord webhook: player chat, deaths,
-  joins, leaves and the other tagged game messages Factorio prints,
+- sends a Discord message when a player joins or leaves the game,
 - stops the game gracefully: it warns the players over RCON, waits up to
   `spec.leaveTimeoutSeconds` for them to leave, then sends SIGINT so Factorio
   writes the save file,
@@ -504,10 +503,9 @@ namespace stays in `ImagePullBackOff`.
 - The agent keeps the game binary of every version it ran on the save
   PersistentVolumeClaim (about 313 MB each). Size the claim with room for the
   versions you run on it.
-- The Discord relay relies on the `[TAG]` game-event lines of the Factorio
-  console output (`[JOIN]`, `[LEAVE]`, `[CHAT]`, `[SHOUT]`, `[DEATH]`, etc.).
-  The parsing is unit tested against recorded log lines, but event lines that
-  need a connected client were not verified against a live multiplayer session.
+- The Discord notification for a player who joins or leaves relies on the
+  `[JOIN]` / `[LEAVE]` lines of the Factorio log. Its format was not verified
+  against a live multiplayer session; only the parsing is unit tested.
 - The RCON password reaches the game as a command line argument, so another
   process of the same Pod can read it from `/proc/<pid>/cmdline`. Factorio
   accepts it no other way. When you add a sidecar to the agent Pod, trust

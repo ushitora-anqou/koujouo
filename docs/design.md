@@ -414,8 +414,8 @@ type FactorioServerSpec struct {
 	// +optional
 	GameConfig *GameConfigSpec `json:"gameConfig,omitempty"`
 
-	// notification configures Discord notifications for game events such
-	// as joins, leaves, chat messages and deaths.
+	// notification configures Discord notifications for player
+	// join/leave events.
 	// +optional
 	Notification *NotificationSpec `json:"notification,omitempty"`
 
@@ -786,7 +786,7 @@ internal/agent/
                                   SIGINT → セーブ完了待ち（SIGTERM ハンドラもここ）
   upgrade.go               新規  ByteStream 受信、sha256 検証、reexec(execve(2)、
                                   KOUJOUO_FACTORIO_PID 環境変数で pid 引き継ぎ)
-  logs.go                  新規  [TAG] 付きゲームイベント（JOIN/LEAVE/CHAT/DEATH など）のパース、agent ログへのミラー
+  logs.go                  新規  [JOIN]/[LEAVE] パース、agent ログへのミラー
   notify.go                新規  Discord webhook POST（リトライ付き）
   backup.go                新規  backupLoop（1 時間毎 + graceful stop 後）、S3 PutObject
   rcon.go                  新規  gorcon の薄ラッパ（PlayersOnline/Chat）
@@ -850,7 +850,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 **ゲーム異常終了による agent の終了**: 要求されていないゲームの終了（クラッシュ、OOM kill など）は、ゲームだけを `failed` にして agent を動かしたままにしない。`watchGame` は自分がまだ持っているゲームの終了だけを `Agent.Fatal()` のチャネルに `errUnexpectedGameExit` として流し、`cmd/agent` の `waitForSignal` はシグナル・RPC サーバーのエラーと並べてこのチャネルを待つ。fatal を受けると listener を閉じ、`shutdown` を呼ぶ（ゲームは既に終わっているので stop は何もしない）うえで fatal のエラーを返すため、agent は非ゼロで終了し、`restartPolicy: Always` の kubelet がコンテナを再起動する。新しい agent は `Resume` → `resumeFromState` で save volume の `agent-state.json` から復帰し、controller の `configure` を待たずにゲームを起動する。繰り返し落ちるゲームは CrashLoopBackOff として観測できる。要求された stop（SIGTERM、`stop`、バージョン変更）は fatal 経路に入らない: `watchGame` は自分が持っているゲームだけを報告し、`stopLocked` は終了が見える前にハンドルをクリアする。resume 自体の失敗（ダウンロード・起動の失敗）はゲームを起動しなかっただけなので fatal ではなく、従来どおり 3 回の再試行で諦める。
 
-**ゲーム出力の読み取り**: `copyGameOutput` は行単位で agent ログに写し、`[TAG]` 付きのゲームイベント行（`[JOIN]` / `[LEAVE]` / `[CHAT]` / `[SHOUT]` / `[DEATH]` / `[KICK]` / `[BAN]` / `[COMMAND]` / `[WARNING]` など）をタイムスタンプとタグを除いた本文のまま Discord へ流す。ANSI カラーコードは解析前に取り除き、エンジンのログ行は無視する。読み取りがゲームの書き込みを止めないことが最優先なので、(a) `bufio.Scanner` のバッファを 64 KiB から開始し 1 MiB の行まで受け付け、(b) scanner が諦めた残りを `io.Copy(io.Discard, reader)` で読み捨て、(c) 通知は容量 64 のキューと送信ゴルーチンに分離し、キューが溢れたら通知を捨てる（webhook が詰まってもゲームを止めない）。
+**ゲーム出力の読み取り**: `copyGameOutput` は行単位で agent ログに写し、`[JOIN]` / `[LEAVE]` を Discord へ流す。読み取りがゲームの書き込みを止めないことが最優先なので、(a) `bufio.Scanner` のバッファを 64 KiB から開始し 1 MiB の行まで受け付け、(b) scanner が諦めた残りを `io.Copy(io.Discard, reader)` で読み捨て、(c) 通知は容量 64 のキューと送信ゴルーチンに分離し、キューが溢れたら通知を捨てる（webhook が詰まってもゲームを止めない）。
 
 **save volume の権限**: pod に `fsGroup: 65532` を付ける。root 所有の volume を払い出す CSI でも、nonroot の agent が書き込れるようにするため。
 
@@ -866,7 +866,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 | 対象 | ファイル | 内容 |
 |---|---|---|
-| ログパース | `internal/agent/logs.go` | `[JOIN]` / `[LEAVE]` / `[CHAT]` / `[DEATH]` / `[SHOUT]` などの `[TAG]` 付きゲームイベントの解析（日付・経過秒数・ANSI 付きの実ログ形式のテーブルテスト）、エンジンログ行を無視すること、Discord への本文転送。加えて出力読み取りが止まらないこと: 64 KiB を超える長い行（`TestCopyGameOutputHandlesLongLines`）、応答しない webhook（`TestCopyGameOutputDoesNotBlockOnASlowWebhook`）、1 MiB 超の行のあとの読み捨て（`TestCopyGameOutputDiscardsTheRestOfAnOverlongStream`） |
+| ログパース | `internal/agent/logs.go` | `[JOIN] anqou joined the game` / `[LEAVE] ... left the game` の正規表現（実ログの形式に対するテーブルテスト）。加えて出力読み取りが止まらないこと: 64 KiB を超える長い行（`TestCopyGameOutputHandlesLongLines`）、応答しない webhook（`TestCopyGameOutputDoesNotBlockOnASlowWebhook`）、1 MiB 超の行のあとの読み捨て（`TestCopyGameOutputDiscardsTheRestOfAnOverlongStream`） |
 | graceful stop 状態機械 | `internal/agent/stop.go` | プレイヤー 0 人なら即 SIGINT、1 人以上なら rcon 呼び出し→退出検知/タイムアウト。rcon とプロセスは偽物（interface）。`leaveTimeoutSeconds: 0` は待たない |
 | tar.xz 展開 | `internal/agent/download.go` | 小さな .tar.xz を fixture に展開検証、パストラバーサ (`../`) 拒否 |
 | Discord 投稿 | `internal/agent/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
@@ -943,7 +943,7 @@ controller のロジックを実際の API server で検証。agent は動かな
 - `DISCORD_WEBHOOK_URL`: 設定時のみ Secret を作り、`spec.notification.discordWebhookURL` から参照する。未設定なら通知なしで動く（skip しない）。URL はコード・workflow・コミット対象のファイルには書かない
 - e2e の Factorio ダウンロードは stable（認証不要）を使うため `downloadCredentials` は設定しない
 
-Discord 通知の検証範囲: join/leave/chat/death などのゲームイベントはプレイヤーの接続が必要なため e2e では発生しない。確認できるのは「webhook URL を Secret 経由で agent に配信した状態で、通知失敗（404 等）が agent ログに出ないこと」までである。`[TAG]` 付きゲームイベントの解析から webhook POST までの経路は unit テスト（`internal/agent/logs_test.go`、`notify_test.go`）でしか検証できておらず、実運用での確認が残る（§8.6）。
+Discord 通知の検証範囲: join/leave はプレイヤーの接続が必要なため e2e では発生しない。確認できるのは「webhook URL を Secret 経由で agent に配信した状態で、通知失敗（404 等）が agent ログに出ないこと」までである。join/leave の通知経路（`[JOIN]`/`[LEAVE]` の解析から webhook POST まで）は unit テスト（`internal/agent/logs_test.go`、`notify_test.go`）でしか検証できておらず、実運用での確認が残る（§8.6）。
 
 ### 7.4 CI
 
@@ -976,7 +976,7 @@ image の 3 job のうち `meta` と `build` は `make` を通さず `nix build`
 3. **controller イメージ名の伝達**: → manager の設定ファイルの `controllerImage`（Deployment が ConfigMap として mount する `/etc/koujouo/manager.yaml`）で与える（§2.5）。環境変数 `KOUJOUO_CONTROLLER_IMAGE` は廃止した。
 4. **`players` の集計**: → agent が 10 秒ごとに rcon `/players online count` をポーリングし、失敗時は前回値を維持する。実測の応答は `Online players (0):\n`。
 5. **phase の二重管理**: → conditions を正とし、phase は conditions から合成する（`internal/controller/status.go`）。
-6. **`[TAG]` 付きゲームイベントのログ形式**: Factorio 2.x の stdout は `<date> <time> [TAG] <body>`（例: `[CHAT] Alice: hello`、`[DEATH] Bob was killed by small-biter`）で、`[JOIN]` / `[LEAVE]` / `[CHAT]` / `[SHOUT]` / `[DEATH]` / `[KICK]` / `[BAN]` などのタグがある。実ログ由来の形式を unit テストのフィクスチャにしているが、プレイヤー接続を要するタグ（JOIN/LEAVE/DEATH など）は実運用で確認し、必要なら `internal/agent/logs.go` の正規表現を調整すること。
+6. **`[JOIN]` / `[LEAVE]` の正確なログ形式**: **未検証のまま**。プレイヤー接続を要するため、unit テストのフィクスチャでしか確認していない。実運用でプレイヤーの出入りを確認し、必要なら `internal/agent/logs.go` の正規表現を調整すること。
 7. **experimental ビルドの認証付きダウンロード**: `?username=&token=` の URL 組み立ては unit テストで検証済み。実際の認証付きダウンロードは行っていない。
 8. **ゲームプロセスの異常終了**: → agent は `Agent.Fatal()` で `errUnexpectedGameExit` を報告し、`cmd/agent` が listener を閉じて非ゼロで終了する。コンテナは `restartPolicy: Always` の kubelet が再起動し、新しい agent が `agent-state.json` から復帰する（§6）。繰り返し落ちるゲームは CrashLoopBackOff になる。要求された stop は fatal 経路に入らない。README の Known limitations に記載。
 9. **過去バージョンのゲームバイナリ**: save PVC の `cacheDir` に残る（約 313 MB / 版）。Pod 再作成や suspend を跨いで保持されるため、save PVC の容量は実行するバージョンの数に合わせて確保する。

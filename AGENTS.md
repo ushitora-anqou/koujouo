@@ -129,15 +129,6 @@ README.md).
   path: `watchGame` reports only a game the agent still owns and `stopLocked` clears the
   handle before the exit is seen, so SIGTERM, `stop` and a version change never look like a
   crash.
-- **Every tagged Factorio game event is forwarded to Discord** (`copyGameOutput` in
-  `internal/agent/logs.go`). Factorio prints chat and other game messages as dated lines
-  with a tag (`[JOIN]`, `[LEAVE]`, `[CHAT]`, `[SHOUT]`, `[DEATH]`, `[KICK]`, `[BAN]`,
-  `[COMMAND]`, `[WARNING]`, ...); the agent strips the timestamp and tag and posts the
-  body to the webhook, covering player chat and death messages alike. ANSI color
-  sequences are stripped before parsing, and engine log lines are ignored. The
-  notification queue drops events when a slow webhook backs up, so the game output pipe
-  never blocks. The parsing is unit tested; event lines that need a connected client are
-  not covered end to end.
 - **The agent Pod is protected by a NetworkPolicy** (`internal/controller/resources/networkpolicy.go`).
   Ingress admits UDP 34197 from any source, because the players connect from anywhere, and
   TCP 9550 — the token-authenticated but plain-text Cap'n Proto RPC — from the manager namespace
@@ -716,7 +707,7 @@ code:
 | A restarted Pod: the server turns `Pending` while the crashed agent is gone and continues with the agent that resumed the cached configuration, which needs no `configure` | `factorioserver_controller_test.go`, "When the agent crashed and the Pod restarted" |
 | A referenced ConfigMap or Secret that changes reconfigures the agent on the next reconcile (and only then), and a reference that cannot be resolved yet is retried after `RetryInterval` instead of failing the reconcile | `factorioserver_controller_test.go`, "When a referenced ConfigMap or Secret changes" and "When a spec reference cannot be resolved" |
 | A server without `spec.gameVersion` resolves `stable.headless`, follows a newly published stable release automatically, reports a failed lookup in `GameVersionUnavailable` while keeping the running version and retries after `RetryInterval`, and an explicit version bypasses the resolver | `internal/controller/latestversion_internal_test.go`, `internal/controller/gameversion_test.go`, "FactorioServer without spec.gameVersion" |
-| Tagged game events (`[JOIN]`, `[LEAVE]`, `[CHAT]`, `[DEATH]`, `[SHOUT]`, ...) are parsed and relayed to Discord with ANSI stripped and engine logs ignored; long game output lines, a webhook that does not answer, an overlong stream that must still be drained | `internal/agent/logs_test.go` |
+| Long game output lines, a webhook that does not answer, an overlong stream that must still be drained | `internal/agent/logs_test.go` |
 | The default `config.ini` of a configuration without `spec.gameConfig`, and the delivered one winning | `internal/agent/config_test.go` |
 | `Shutdown` returning at its deadline while a configure holds the lock, the resume retry of a transient failure, a game that exits on its own reaching `Fatal()` and a graceful stop staying out of it | `internal/agent/agent_test.go` |
 | A failing S3 endpoint and an empty saves directory: the backup is logged and skipped, the loop still ends with its context. An unchanged save file (same name, modification time and size) is skipped across restarts via `backup-state.json`, a changed save or destination uploads again, and a failed upload records no fingerprint. `retentionCount` deletes only the agent's own keys beyond the newest N, keeps everything when unset, ignores foreign keys sharing the prefix, and a refused `DeleteObjects` keeps the upload and is retried by the next upload of a changed save | `internal/agent/backup_test.go` |

@@ -366,8 +366,8 @@ spec:
                   type: integer
                 notification:
                   description: |-
-                    notification configures Discord notifications for game events such
-                    as joins, leaves, chat messages and deaths.
+                    notification configures Discord notifications for player
+                    join/leave events.
                   properties:
                     discordWebhookURL:
                       description: |-

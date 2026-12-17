@@ -76,8 +76,8 @@ type FactorioServerSpec struct {
 	// +optional
 	GameConfig *GameConfigSpec `json:"gameConfig,omitempty"`
 
-	// notification configures Discord notifications for game events such
-	// as joins, leaves, chat messages and deaths.
+	// notification configures Discord notifications for player
+	// join/leave events.
 	// +optional
 	Notification *NotificationSpec `json:"notification,omitempty"`
 
