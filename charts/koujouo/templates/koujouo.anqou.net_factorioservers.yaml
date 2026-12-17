@@ -210,6 +210,14 @@ spec:
                         is always used.
                       pattern: ^https?://.+$
                       type: string
+                    intervalSeconds:
+                      default: 300
+                      description: |-
+                        intervalSeconds is how often the agent uploads the save file to
+                        the bucket. Defaults to 300 (5 minutes).
+                      format: int32
+                      minimum: 60
+                      type: integer
                     retentionCount:
                       description: |-
                         retentionCount is how many of the newest backups stay in the

@@ -18,6 +18,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -35,13 +36,16 @@ import (
 	"github.com/go-logr/logr"
 )
 
-// Backup parameters. Uploads run on an hourly ticker and once after
-// every graceful stop; backups beyond the retention count are deleted
-// after each successful upload.
+// Backup parameters. Uploads run at the configured interval (5 minutes
+// by default) and once after every graceful stop; backups beyond the
+// retention count are deleted after each successful upload. A backup
+// whose save file did not change since the last successful upload is
+// skipped.
 const (
 	backupKeyPrefix      = "factorio-map-"
 	backupKeyTimeFormat  = "20060102-150405"
-	defaultBackupPeriod  = 1 * time.Hour
+	backupStateFileName  = "backup-state.json"
+	defaultBackupPeriod  = 5 * time.Minute
 	backupRegionFallback = "us-west-00"
 	saveFileSuffix       = ".zip"
 	tempSaveSuffix       = ".tmp.zip"
@@ -65,12 +69,45 @@ var errNoSave = errors.New("no finished save file")
 // uploader uploads the save file to an S3-compatible bucket and prunes
 // the backups beyond the retention count.
 type uploader struct {
-	client *s3.Client
-	bucket string
+	client      *s3.Client
+	endpointURL string
+	bucket      string
 
 	// retentionCount is how many of the newest backups stay in the
 	// bucket. Zero keeps every backup.
 	retentionCount int32
+}
+
+// saveFingerprint identifies the content state of one save file.
+type saveFingerprint struct {
+	Name             string `json:"name"`
+	ModifiedUnixNano int64  `json:"modifiedUnixNano"`
+	Size             int64  `json:"size"`
+}
+
+// backupState is persisted on the save volume, so the decision to skip
+// an unchanged save survives a pod restart or an agent upgrade.
+type backupState struct {
+	EndpointURL string           `json:"endpointUrl,omitempty"`
+	Bucket      string           `json:"bucket,omitempty"`
+	Save        *saveFingerprint `json:"save,omitempty"`
+}
+
+// matches reports whether state recorded a successful upload of the save
+// file with fingerprint to the destination of u.
+func (s *backupState) matches(u *uploader, fingerprint saveFingerprint) bool {
+	return s != nil && s.Save != nil &&
+		s.EndpointURL == u.endpointURL && s.Bucket == u.bucket &&
+		*s.Save == fingerprint
+}
+
+// fingerprintOf returns the fingerprint of an opened save file.
+func fingerprintOf(info os.FileInfo) saveFingerprint {
+	return saveFingerprint{
+		Name:             info.Name(),
+		ModifiedUnixNano: info.ModTime().UnixNano(),
+		Size:             info.Size(),
+	}
 }
 
 // newUploader builds the S3 client for the backup settings. Path-style
@@ -94,6 +131,7 @@ func newUploader(ctx context.Context, settings *BackupSettings) (*uploader, erro
 
 	return &uploader{
 		client:         client,
+		endpointURL:    settings.EndpointURL,
 		bucket:         settings.Bucket,
 		retentionCount: settings.RetentionCount,
 	}, nil
@@ -108,13 +146,18 @@ func (u *uploader) upload(ctx context.Context, log logr.Logger, path, key string
 
 	defer file.Close() //nolint:errcheck // Read-only, nothing to flush.
 
+	return u.uploadFile(ctx, log, file, path, key)
+}
+
+// uploadFile stores an open save file under key.
+func (u *uploader) uploadFile(ctx context.Context, log logr.Logger, file *os.File, path, key string) error {
 	input := &s3.PutObjectInput{ //nolint:exhaustruct_v5 // Only the object destination and body matter.
 		Bucket: aws.String(u.bucket),
 		Key:    aws.String(key),
 		Body:   file,
 	}
 
-	_, err = u.client.PutObject(ctx, input)
+	_, err := u.client.PutObject(ctx, input)
 	if err != nil {
 		return fmt.Errorf("could not upload %s to %s: %w", key, u.bucket, err)
 	}
@@ -289,28 +332,36 @@ func regionFromEndpointURL(endpointURL string) string {
 	return backupRegionFallback
 }
 
-// backupLoop uploads the save file once and then every backup period,
+// backupLoop uploads the save file once and then every backup interval,
 // until the context ends.
 func (a *Agent) backupLoop(ctx context.Context) {
 	a.backupOnce(ctx)
 
-	ticker := time.NewTicker(a.backupPeriod)
-	defer ticker.Stop()
-
 	for {
+		_, period := a.currentBackup()
+
+		timer := time.NewTimer(period)
+
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+
 			return
-		case <-ticker.C:
+		case <-a.backupChanged:
+			timer.Stop()
+		case <-timer.C:
 			a.backupOnce(ctx)
 		}
 	}
 }
 
-// backupOnce uploads the newest save file one time and then prunes the
-// backups beyond the retention count. It does nothing while backups are
-// disabled.
+// backupOnce uploads the newest save file when it changed since the last
+// successful upload, and then prunes the backups beyond the retention
+// count. It does nothing while backups are disabled.
 func (a *Agent) backupOnce(ctx context.Context) {
+	a.backupMu.Lock()
+	defer a.backupMu.Unlock()
+
 	upload := a.currentUploader()
 	if upload == nil {
 		return
@@ -326,20 +377,109 @@ func (a *Agent) backupOnce(ctx context.Context) {
 		return
 	}
 
+	file, err := os.Open(path) //nolint:gosec // The path is built by the agent itself.
+	if err != nil {
+		a.log.Error(err, "Could not open the save file for the backup", "path", path)
+
+		return
+	}
+
+	defer file.Close() //nolint:errcheck // Read-only, nothing to flush.
+
+	info, err := file.Stat()
+	if err != nil {
+		a.log.Error(err, "Could not stat the save file for the backup", "path", path)
+
+		return
+	}
+
+	fingerprint := fingerprintOf(info)
+
+	state, err := loadBackupState(a.saveDir)
+	if err != nil {
+		a.log.Error(err, "Could not load the backup state")
+	}
+
+	if state.matches(upload, fingerprint) {
+		a.log.Info("Skipped the backup because the save file is unchanged", "path", path)
+
+		return
+	}
+
+	a.uploadBackup(ctx, upload, file, path, fingerprint)
+}
+
+// uploadBackup uploads the opened save file, records its fingerprint and
+// prunes the backups beyond the retention count.
+func (a *Agent) uploadBackup(
+	ctx context.Context,
+	upload *uploader,
+	file *os.File,
+	path string,
+	fingerprint saveFingerprint,
+) {
 	key := backupKey(a.now())
 
-	err = upload.upload(ctx, a.log, path, key)
+	err := upload.uploadFile(ctx, a.log, file, path, key)
 	if err != nil {
 		a.log.Error(err, "Could not upload the save file")
 
 		return
 	}
 
-	// A failed prune keeps the upload: the next one retries it.
+	err = saveBackupState(a.saveDir, &backupState{
+		EndpointURL: upload.endpointURL,
+		Bucket:      upload.bucket,
+		Save:        &fingerprint,
+	})
+	if err != nil {
+		a.log.Error(err, "Could not save the backup state")
+	}
+
+	// A failed prune keeps the upload: the next upload retries it.
 	err = upload.prune(ctx, a.log, key)
 	if err != nil {
 		a.log.Error(err, "Could not delete the old backups")
 	}
+}
+
+// loadBackupState reads the backup state from dir. It returns nil when no
+// state file exists.
+func loadBackupState(dir string) (*backupState, error) {
+	stateFile := filepath.Join(dir, backupStateFileName)
+
+	encoded, err := os.ReadFile(stateFile) //nolint:gosec // The path is built by the agent itself.
+	if os.IsNotExist(err) {
+		return nil, nil //nolint:nilnil // No state means the next backup uploads.
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("could not read the backup state: %w", err)
+	}
+
+	state := &backupState{} //nolint:exhaustruct_v5 // Filled by unmarshal.
+
+	err = json.Unmarshal(encoded, state)
+	if err != nil {
+		return nil, fmt.Errorf("could not decode the backup state: %w", err)
+	}
+
+	return state, nil
+}
+
+// saveBackupState writes the backup state into dir atomically.
+func saveBackupState(dir string, state *backupState) error {
+	encoded, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("could not encode the backup state: %w", err)
+	}
+
+	err = writeFileSync(filepath.Join(dir, backupStateFileName), encoded)
+	if err != nil {
+		return fmt.Errorf("could not write the backup state: %w", err)
+	}
+
+	return nil
 }
 
 // latestSave returns the newest finished save file of the saves

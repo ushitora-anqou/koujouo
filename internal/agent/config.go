@@ -73,6 +73,10 @@ type BackupSettings struct {
 	// RetentionCount is how many of the newest backups stay in the
 	// bucket. Zero keeps every backup.
 	RetentionCount int32 `json:"retentionCount,omitempty"`
+
+	// IntervalSeconds is how often the agent uploads the save file.
+	// Zero falls back to the default (300 seconds).
+	IntervalSeconds int32 `json:"intervalSeconds,omitempty"`
 }
 
 // persistedState is the JSON layout of the state file.
@@ -119,7 +123,7 @@ func saveState(dir string, state *persistedState) error {
 		return fmt.Errorf("could not encode the agent state: %w", err)
 	}
 
-	return writeFileSync(filepath.Join(dir, stateFileName), encoded, privateFileMode)
+	return writeFileSync(filepath.Join(dir, stateFileName), encoded)
 }
 
 // loadState reads the state file from dir. It returns nil when no state
@@ -146,7 +150,7 @@ func loadState(dir string) (*persistedState, error) {
 
 // writeFileSync writes data to path atomically (via a temporary file in
 // the same directory) and fsyncs it.
-func writeFileSync(path string, data []byte, mode os.FileMode) error {
+func writeFileSync(path string, data []byte) error {
 	temporary, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("could not create a temporary file for %s: %w", path, err)
@@ -162,7 +166,7 @@ func writeFileSync(path string, data []byte, mode os.FileMode) error {
 			return fmt.Errorf("could not write %s: %w", path, err)
 		}
 
-		err = temporary.Chmod(mode)
+		err = temporary.Chmod(privateFileMode)
 		if err != nil {
 			return fmt.Errorf("could not set the mode of %s: %w", temporaryName, err)
 		}

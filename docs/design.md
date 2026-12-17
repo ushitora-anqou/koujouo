@@ -361,6 +361,7 @@ Kubernetes API conventions（`sig-architecture/api-conventions.md`）と CloudNa
 | `backup.bucket` | `backup.bucket`（required） | Velero `objectStorage.bucket` と同一 |
 | `backup.s3Credentials`（2 selector） | `backup.credentials` 構造体 `{accessKeyId, secretAccessKey *corev1.SecretKeySelector}`（両方 required） | CNPG `S3Credentials`（`accessKeyId` / `secretAccessKey`、両方の設定を必須化する CEL/XValidation）と同一。B2 のリージョンは endpoint URL に含まれるため `region` フィールドは省く（SigV4 のリージョンは endpoint URL から解析される。不可欠なら将来追加） |
 | （追加）`backup.retentionCount` | `backup.retentionCount *int32`（optional、Minimum 1） | Velero `BackupStorageLocationSpec` の `ttl` は期間だが、本 operator は世代数。CNPG の `RetentionPolicy`（`retentionPolicy: "30d"`）は期間で、オブジェクト削除はバケット側。アップロードのたびに削除するため世代数が単純で、未指定なら従来どおり削除しない |
+| （追加）`backup.intervalSeconds` | `backup.intervalSeconds *int32`（optional、default 300、Minimum 60） | 既定 5 分。最新セーブのファイル名・mtime・size が前回成功アップロード時と同じなら、定期バックアップと graceful stop 後の両方でアップロードをスキップする。その指紋は save volume の `backup-state.json` に永続化する |
 | `gameConfig.configMapRef` | `gameConfig.config corev1.ConfigMapKeySelector`（required） | キー指定が必要なため `LocalObjectReference` ではなく `ConfigMapKeySelector`。フィールド名は用途ベース |
 | `gameConfig.whitelistConfigMapRef` | `gameConfig.serverWhitelist *corev1.ConfigMapKeySelector`（optional） | Factorio 用語は server whitelist。キー指定が必要なため同上 |
 | （プランのコメントのみ）`downloadCredentials` | `downloadCredentials {username, token *corev1.SecretKeySelector}`（optional） | experimental/旧版ビルドの `?username=&token=` 用。Secret 参照は SecretKeySelector で統一 |
@@ -489,6 +490,13 @@ type BackupSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	RetentionCount *int32 `json:"retentionCount,omitempty"`
+
+	// intervalSeconds is how often the agent uploads the save file to
+	// the bucket. Defaults to 300 (5 minutes).
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:default=300
+	IntervalSeconds *int32 `json:"intervalSeconds,omitempty"`
 }
 
 // S3Credentials references the static S3 credentials.
@@ -650,6 +658,9 @@ struct BackupSettings {
   # deleted after each successful upload. 0 keeps every backup, like an
   # agent that predates the field.
   retentionCount  @4 :Int32;
+  # How often the agent uploads the save file, in seconds. 0 means the
+  # default (300), which an old manager or a cached state leaves.
+  intervalSeconds @5 :Int32;
 }
 
 struct Config {
@@ -817,7 +828,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 1. `ensureAgentObjects(server)` — `ensureStatefulSet` と `ensureNetworkPolicy`。suspend なら agent.stop → STS 削除 → Suspended condition。PVC と NetworkPolicy は触らない（NetworkPolicy は FactorioServer を owner とするので GC が消す）。
 2. pod (agent) の IP を取得し `dial`。失敗時は `RequeueAfter`（短间隔）。
-3. `Agent.status()` を取得。`gameVersion != spec.gameVersion` なら `Agent.configure(fullConfig)` を呼び、返ってくるのを待つ（agent が drain → download → restart を実施）。それ以外は差分（files 等）があれば `configure`。差分の判定は generation・game version に加えて、解決後の設定全体のハッシュ（`agentConfig.configHash`。game version、files の名前と内容、Discord webhook、leaveTimeout、backup の endpoint/bucket/key、ダウンロード資格情報）と `status.observedConfigHash` の比較で行う。参照先の ConfigMap / Secret の編集は generation を変えないため、このハッシュが無いと spec を触るまで反映されない。
+3. `Agent.status()` を取得。`gameVersion != spec.gameVersion` なら `Agent.configure(fullConfig)` を呼び、返ってくるのを待つ（agent が drain → download → restart を実施）。それ以外は差分（files 等）があれば `configure`。差分の判定は generation・game version に加えて、解決後の設定全体のハッシュ（`agentConfig.configHash`。game version、files の名前と内容、Discord webhook、leaveTimeout、backup の endpoint/bucket/key/retentionCount/intervalSeconds、ダウンロード資格情報）と `status.observedConfigHash` の比較で行う。参照先の ConfigMap / Secret の編集は generation を変えないため、このハッシュが無いと spec を触るまで反映されない。
 4. `syncStatus` で phase / conditions / currentGameVersion / onlinePlayers / observedGeneration を更新し、`configure` が成功したときだけ `observedConfigHash` を確定する（進捗ポーリングのパッチでは更新しない。失敗時は次の reconcile が再試行する）。
 5. 定期 requeue（例: 30 秒）で onlinePlayers を更新。
 
@@ -859,7 +870,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 | graceful stop 状態機械 | `internal/agent/stop.go` | プレイヤー 0 人なら即 SIGINT、1 人以上なら rcon 呼び出し→退出検知/タイムアウト。rcon とプロセスは偽物（interface）。`leaveTimeoutSeconds: 0` は待たない |
 | tar.xz 展開 | `internal/agent/download.go` | 小さな .tar.xz を fixture に展開検証、パストラバーサ (`../`) 拒否 |
 | Discord 投稿 | `internal/agent/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
-| S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。インメモリの S3 fake（PutObject / ListObjectsV2 のページング / DeleteObjects）で `retentionCount` を超えた古いキーだけが消えること、未指定なら何も消さないこと、キー形式に合わないオブジェクトを消さないこと、DeleteObjects が拒否されてもアップロードが成立して次のアップロードで削除を再試行すること。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
+| S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。インメモリの S3 fake（PutObject / ListObjectsV2 のページング / DeleteObjects）で `retentionCount` を超えた古いキーだけが消えること、未指定なら何も消さないこと、キー形式に合わないオブジェクトを消さないこと、DeleteObjects が拒否されてもアップロードが成立して次のアップロードで削除を再試行すること。未変更セーブ（ファイル名・mtime・size）のスキップと `backup-state.json` による再起動後の維持、宛先変更時の再アップロード、間隔既定値（300 秒）と設定値・テスト上書きの解決。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
 | capnp プロトコル | `rpc/` + `internal/agent` | `net.Pipe` 上で本物の rpc.Serve/NewConn を使い、configure/status/stop/upgrade（小バイナリ）の往復を検証。RPC トークン: `Options.Token` を設定した agent で status はトークン無しで成功し、configure / stop / upgrade は誤ったトークンを拒否し、正しいトークンは通り、`Options.TokenFile` の場合は毎回読み直して書き換え後の値を次の呼び出しが見ること（`TestAgentRejectsAWrongToken`、`TestAgentReadsTheTokenFile`）。`Shutdown` が期限で戻ること（`TestShutdownReturnsWhenTheConfigureHoldsTheLock`）、resume の一時失敗の再試行（`TestResumeRetriesATransientFailure`）。ゲームの異常終了が `Fatal()` に届くこと（`TestAgentReportsACrashedGame`）と、要求された stop が fatal 経路に入らないこと（`TestAgentKeepsAGracefulStopOutOfTheFatalChannel`） |
 | 既定 config.ini | `internal/agent/config.go` | 配信ファイルが空のときに `<saveDir>/config.ini` の `write-data` が saveDir を指すこと、配信された config.ini を上書きしないこと |
 | state 復元 | `internal/agent/config.go` | キャッシュ JSON の往復 |

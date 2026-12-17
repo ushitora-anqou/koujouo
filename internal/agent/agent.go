@@ -121,7 +121,9 @@ type Options struct {
 	// drain and how long to wait between the query retries.
 	DrainPollInterval time.Duration
 
-	// BackupPeriod is the period of the save uploads.
+	// BackupPeriod overrides the upload interval of the backup settings.
+	// Zero uses the configured intervalSeconds; the tests set it to keep
+	// the backup loop fast.
 	BackupPeriod time.Duration
 
 	// SaveWaitTimeout bounds how long the game may take to write the
@@ -155,10 +157,10 @@ type Agent struct {
 	dialRcon   rconDialer
 	now        func() time.Time
 
-	playersPollInterval time.Duration
-	drainPollInterval   time.Duration
-	backupPeriod        time.Duration
-	saveWaitTimeout     time.Duration
+	playersPollInterval  time.Duration
+	drainPollInterval    time.Duration
+	backupPeriodOverride time.Duration
+	saveWaitTimeout      time.Duration
 
 	// mu serializes the lifecycle operations (configure, stop, upgrade
 	// exec) and guards the fields below it. It is held for the whole
@@ -197,6 +199,18 @@ type Agent struct {
 	liveMu   sync.Mutex
 	notifier *notifier
 	backup   *uploader
+
+	// backupPeriod is the interval of the periodic backup uploads,
+	// guarded by liveMu.
+	backupPeriod time.Duration
+
+	// backupMu serializes the backup checks and uploads of the periodic
+	// loop and the backup after a graceful stop.
+	backupMu sync.Mutex
+
+	// backupChanged is raised when the backup interval changes, so the
+	// backup loop reschedules its timer.
+	backupChanged chan struct{}
 }
 
 // statusSnapshot is the state a status call reports.
@@ -228,25 +242,30 @@ func New(log logr.Logger, options Options) (*Agent, error) {
 		return nil, fmt.Errorf("could not create the cache directory: %w", err)
 	}
 
-	return &Agent{ //nolint:exhaustruct_v5 // Zero-valued state fields are the intended defaults.
-		log:                 log,
-		saveDir:             options.SaveDir,
-		cacheDir:            options.CacheDir,
-		tokenFile:           options.TokenFile,
-		token:               options.Token,
-		httpClient:          options.HTTPClient,
-		execBinary:          options.ExecBinary,
-		dialRcon:            options.DialRcon,
-		now:                 options.Now,
-		playersPollInterval: options.PlayersPollInterval,
-		drainPollInterval:   options.DrainPollInterval,
-		backupPeriod:        options.BackupPeriod,
-		saveWaitTimeout:     options.SaveWaitTimeout,
-		fatal:               make(chan error, 1),
+	gameAgent := &Agent{ //nolint:exhaustruct_v5 // Zero-valued state fields are the intended defaults.
+		log:                  log,
+		saveDir:              options.SaveDir,
+		cacheDir:             options.CacheDir,
+		tokenFile:            options.TokenFile,
+		token:                options.Token,
+		httpClient:           options.HTTPClient,
+		execBinary:           options.ExecBinary,
+		dialRcon:             options.DialRcon,
+		now:                  options.Now,
+		playersPollInterval:  options.PlayersPollInterval,
+		drainPollInterval:    options.DrainPollInterval,
+		backupPeriodOverride: options.BackupPeriod,
+		saveWaitTimeout:      options.SaveWaitTimeout,
+		fatal:                make(chan error, 1),
+		backupChanged:        make(chan struct{}, 1),
 		status: statusSnapshot{ //nolint:exhaustruct_v5 // Reports no game before the first configure.
 			phase: rpcapi.Phase_pending,
 		},
-	}, nil
+	}
+
+	gameAgent.backupPeriod = gameAgent.backupInterval(nil)
+
+	return gameAgent, nil
 }
 
 // withDefaults fills the unset optional fields of the options.
@@ -270,10 +289,6 @@ func (o *Options) withDefaults() {
 
 	if o.DrainPollInterval <= 0 {
 		o.DrainPollInterval = drainPollInterval
-	}
-
-	if o.BackupPeriod <= 0 {
-		o.BackupPeriod = defaultBackupPeriod
 	}
 
 	if o.SaveWaitTimeout <= 0 {
@@ -613,7 +628,22 @@ func (a *Agent) applyRuntimeSettingsLocked(ctx context.Context, state *persisted
 // no game restart. It must be called with the lifecycle lock held.
 func (a *Agent) applyLiveSettingsLocked(ctx context.Context, config *Config) {
 	a.setNotifier(newNotifier(config.DiscordWebhookURL, a.httpClient))
-	a.setUploader(a.uploaderFor(ctx, config.Backup))
+	a.setUploader(a.uploaderFor(ctx, config.Backup), a.backupInterval(config.Backup))
+}
+
+// backupInterval returns the interval of the periodic backup uploads: the
+// test override when set, the configured intervalSeconds when positive,
+// otherwise the default.
+func (a *Agent) backupInterval(settings *BackupSettings) time.Duration {
+	if a.backupPeriodOverride > 0 {
+		return a.backupPeriodOverride
+	}
+
+	if settings != nil && settings.IntervalSeconds > 0 {
+		return time.Duration(settings.IntervalSeconds) * time.Second
+	}
+
+	return defaultBackupPeriod
 }
 
 // uploaderFor builds the S3 uploader of the backup settings, or nil
@@ -790,9 +820,9 @@ func (a *Agent) writeConfigFileLocked(file ConfigFile) error {
 	case configFileIniName:
 		content := rewriteWriteData(file.Content, a.saveDir)
 
-		return writeFileSync(filepath.Join(a.saveDir, configFileIniName), []byte(content), privateFileMode)
+		return writeFileSync(filepath.Join(a.saveDir, configFileIniName), []byte(content))
 	case serverWhitelistName:
-		return writeFileSync(filepath.Join(a.saveDir, serverWhitelistName), []byte(file.Content), privateFileMode)
+		return writeFileSync(filepath.Join(a.saveDir, serverWhitelistName), []byte(file.Content))
 	default:
 		a.log.Info("Ignored an unknown delivered file", "name", file.Name)
 
@@ -1064,21 +1094,44 @@ func (a *Agent) currentNotifier() *notifier {
 	return a.notifier
 }
 
-// setUploader switches the uploader the backups use.
-func (a *Agent) setUploader(upload *uploader) {
+// setUploader switches the uploader and the interval the backups use. A
+// changed interval wakes the backup loop, so it reschedules its timer.
+func (a *Agent) setUploader(upload *uploader, period time.Duration) {
 	a.liveMu.Lock()
-	defer a.liveMu.Unlock()
-
+	changed := a.backupPeriod != period
 	a.backup = upload
+	a.backupPeriod = period
+	a.liveMu.Unlock()
+
+	if !changed {
+		return
+	}
+
+	select {
+	case a.backupChanged <- struct{}{}:
+	default:
+	}
 }
 
 // currentUploader returns the uploader to use for a new backup, or nil
 // when backups are disabled.
 func (a *Agent) currentUploader() *uploader {
+	upload, _ := a.currentBackup()
+
+	return upload
+}
+
+// currentBackup returns the uploader and the interval of the backup loop.
+func (a *Agent) currentBackup() (*uploader, time.Duration) {
 	a.liveMu.Lock()
 	defer a.liveMu.Unlock()
 
-	return a.backup
+	period := a.backupPeriod
+	if period <= 0 {
+		period = defaultBackupPeriod
+	}
+
+	return a.backup, period
 }
 
 // snapshot returns the state a status call reports.
@@ -1297,6 +1350,7 @@ func readRPCBackup(rpcConfig rpcapi.Config, config *Config) error {
 	}
 
 	settings.RetentionCount = backup.RetentionCount()
+	settings.IntervalSeconds = backup.IntervalSeconds()
 
 	if settings.EndpointURL == "" || settings.Bucket == "" {
 		return nil

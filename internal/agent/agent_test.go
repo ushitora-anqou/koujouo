@@ -111,7 +111,7 @@ const (
 // tests that the server branch is running.
 func fakeFactorioScript(version string) string {
 	return `#!/bin/sh
-trap 'exit 0' INT TERM
+trap '[ -n "$save" ] && touch "$save"; exit 0' INT TERM
 mode=""
 save=""
 while [ $# -gt 0 ]; do
@@ -479,8 +479,13 @@ func fillConfigureBackup(out rpcapi.Config, config *Config) error {
 	}
 
 	err = backup.SetSecretAccessKey(config.Backup.SecretAccessKey)
+	if err != nil {
+		return err
+	}
 
-	return err
+	backup.SetIntervalSeconds(config.Backup.IntervalSeconds)
+
+	return nil
 }
 
 // readFile reads a file, failing the test on errors.
@@ -632,6 +637,8 @@ func TestAgentConfigureAppliesLiveSettingsWithoutRestart(t *testing.T) {
 	live := roundTripConfig()
 	live.DiscordWebhookURL = liveWebhookURL
 	live.LeaveTimeoutSeconds = longLeaveTimeoutSeconds
+	live.Backup = backupSettings(testBackupEndpointURL)
+	live.Backup.IntervalSeconds = 600
 
 	callConfigure(t, client, live)
 
@@ -649,6 +656,10 @@ func TestAgentConfigureAppliesLiveSettingsWithoutRestart(t *testing.T) {
 
 	if leaveTimeout != longLeaveTimeoutSeconds {
 		t.Errorf("leave timeout = %d, want %d", leaveTimeout, longLeaveTimeoutSeconds)
+	}
+
+	if _, period := gameAgent.currentBackup(); period != 10*time.Minute {
+		t.Errorf("backup interval = %s, want 10m", period)
 	}
 
 	if gameAgent.currentNotifier() == nil {

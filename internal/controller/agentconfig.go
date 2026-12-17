@@ -49,6 +49,10 @@ const (
 	// defaultLeaveTimeoutSeconds is applied when the spec omits it.
 	defaultLeaveTimeoutSeconds = 60
 
+	// defaultBackupIntervalSeconds is applied when the spec omits the
+	// backup interval.
+	defaultBackupIntervalSeconds = 300
+
 	// defaultAgentStatusTimeout bounds a status call. The agent answers it
 	// without taking the lifecycle lock, so it is quick; the bound only
 	// matters for an agent that stops responding without closing the
@@ -75,6 +79,7 @@ type backupSettings struct {
 	accessKeyID     string
 	secretAccessKey string
 	retentionCount  int32
+	intervalSeconds int32
 }
 
 // agentConfig is the full desired state of one agent, assembled from the
@@ -118,6 +123,7 @@ type hashableBackup struct {
 	AccessKeyID     string `json:"accessKeyId"`
 	SecretAccessKey string `json:"secretAccessKey"`
 	RetentionCount  int32  `json:"retentionCount"`
+	IntervalSeconds int32  `json:"intervalSeconds"`
 }
 
 // configHash returns the hash of the resolved configuration, which the
@@ -146,6 +152,7 @@ func (c *agentConfig) configHash() (string, error) {
 			AccessKeyID:     c.backup.accessKeyID,
 			SecretAccessKey: c.backup.secretAccessKey,
 			RetentionCount:  c.backup.retentionCount,
+			IntervalSeconds: c.backup.intervalSeconds,
 		}
 	}
 
@@ -366,6 +373,7 @@ func writeBackupSettings(out rpcapi.Config, backup *backupSettings) error {
 	}
 
 	dst.SetRetentionCount(backup.retentionCount)
+	dst.SetIntervalSeconds(backup.intervalSeconds)
 
 	return nil
 }
@@ -570,10 +578,15 @@ func (r *FactorioServerReconciler) appendBackup(
 		accessKeyID:     accessKeyID,
 		secretAccessKey: secretAccessKey,
 		retentionCount:  0,
+		intervalSeconds: defaultBackupIntervalSeconds,
 	}
 
 	if backup.RetentionCount != nil {
 		config.backup.retentionCount = *backup.RetentionCount
+	}
+
+	if backup.IntervalSeconds != nil {
+		config.backup.intervalSeconds = *backup.IntervalSeconds
 	}
 
 	return nil

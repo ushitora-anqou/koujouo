@@ -31,6 +31,10 @@ spec:
     # deleted after each upload. Unset keeps every backup. The retention
     # needs s3:ListBucket and s3:DeleteObject on the bucket.
     # retentionCount: 24
+    # How often the agent uploads the save file, in seconds. Defaults to
+    # 300 (5 minutes). A save file that did not change since the last
+    # successful backup is skipped.
+    # intervalSeconds: 300
     credentials:
       accessKeyId:
         name: factorioserver-sample-secrets

@@ -21,6 +21,9 @@ struct BackupSettings {
   # deleted after each successful upload. 0 keeps every backup, like an
   # agent that predates the field.
   retentionCount  @4 :Int32;
+  # How often the agent uploads the save file, in seconds. 0 means the
+  # default (300), which an old manager or a cached state leaves.
+  intervalSeconds @5 :Int32;
 }
 
 struct Config {

@@ -161,9 +161,10 @@ func TestStateRoundTrip(t *testing.T) {
 			GameVersion: testGameVersion,
 			Files:       []ConfigFile{{Name: configFileIniName, Content: "[path]\nwrite-data=/var/lib/koujouo\n"}},
 			Backup: &BackupSettings{
-				EndpointURL: "https://s3.us-west-00.backblazeb2.com",
-				Bucket:      "example",
-				AccessKeyID: "key-id",
+				EndpointURL:     testBackupEndpointURL,
+				Bucket:          "example",
+				AccessKeyID:     "key-id",
+				IntervalSeconds: 600,
 			},
 			LeaveTimeoutSeconds: 120,
 		},

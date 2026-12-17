@@ -153,6 +153,13 @@ type BackupSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	RetentionCount *int32 `json:"retentionCount,omitempty"`
+
+	// intervalSeconds is how often the agent uploads the save file to
+	// the bucket. Defaults to 300 (5 minutes).
+	// +optional
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:default=300
+	IntervalSeconds *int32 `json:"intervalSeconds,omitempty"`
 }
 
 // S3Credentials references the static S3 credentials.

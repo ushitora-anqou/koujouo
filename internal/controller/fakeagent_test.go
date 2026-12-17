@@ -61,6 +61,7 @@ type recordedConfig struct {
 	backupAccessKeyID     string
 	backupSecretAccessKey string
 	backupRetentionCount  int32
+	backupIntervalSeconds int32
 	downloadUsername      string
 	downloadToken         string
 }
@@ -284,6 +285,7 @@ func readBackupSettings(config rpcapi.Config, recorded *recordedConfig) error {
 	}
 
 	recorded.backupRetentionCount = backup.RetentionCount()
+	recorded.backupIntervalSeconds = backup.IntervalSeconds()
 
 	return nil
 }

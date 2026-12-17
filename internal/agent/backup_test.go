@@ -46,6 +46,10 @@ const (
 	oldSaveContent   = "an older world"
 	finishedSaveName = "_autosave1.zip"
 
+	// testBackupEndpointURL is the S3 endpoint of the fixture backup
+	// settings.
+	testBackupEndpointURL = "https://s3.us-west-00.backblazeb2.com"
+
 	// temporarySaveName is an unfinished save, never uploaded.
 	temporarySaveName = "_autosave2.tmp.zip"
 
@@ -93,7 +97,7 @@ func TestRegionFromEndpointURL(t *testing.T) {
 		endpointURL string
 		want        string
 	}{
-		{endpointURL: "https://s3.us-west-00.backblazeb2.com", want: "us-west-00"},
+		{endpointURL: testBackupEndpointURL, want: "us-west-00"},
 		{endpointURL: "https://s3.eu-central-00.backblazeb2.com", want: "eu-central-00"},
 		{endpointURL: "http://127.0.0.1:9000", want: backupRegionFallback},
 		{endpointURL: "https://example.com", want: backupRegionFallback},
@@ -399,8 +403,16 @@ func TestAgentBackupOnceWithoutASave(t *testing.T) {
 func newBackupTestAgent(t *testing.T, endpointURL string) *Agent {
 	t.Helper()
 
+	return newUploaderTestAgent(t, t.TempDir(), endpointURL)
+}
+
+// newUploaderTestAgent returns an agent on saveDir whose backups go to
+// endpointURL.
+func newUploaderTestAgent(t *testing.T, saveDir, endpointURL string) *Agent {
+	t.Helper()
+
 	gameAgent, err := New(logr.Discard(), Options{
-		SaveDir:      t.TempDir(),
+		SaveDir:      saveDir,
 		CacheDir:     t.TempDir(),
 		BackupPeriod: backupTestPeriod,
 	})
@@ -413,7 +425,7 @@ func newBackupTestAgent(t *testing.T, endpointURL string) *Agent {
 		t.Fatalf("newUploader() error = %v", err)
 	}
 
-	gameAgent.setUploader(upload)
+	gameAgent.setUploader(upload, backupTestPeriod)
 
 	return gameAgent
 }
@@ -989,7 +1001,7 @@ func TestAgentBackupOnceSurvivesAFailingPrune(t *testing.T) {
 
 	gameAgent := newBackupTestAgent(t, server.URL)
 
-	gameAgent.setUploader(newPruneTestUploader(t, server.URL, 1))
+	gameAgent.setUploader(newPruneTestUploader(t, server.URL, 1), backupTestPeriod)
 
 	writeSaveFile(t, gameAgent.savesDir(), saveFileName, testSaveContent, time.Now())
 
@@ -1005,10 +1017,242 @@ func TestAgentBackupOnceSurvivesAFailingPrune(t *testing.T) {
 		t.Errorf("delete requests = %d, want 1", deletes)
 	}
 
-	// The next backup retries the delete.
+	// A changed save makes the next backup upload and retry the delete.
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, "a newer world", time.Now().Add(time.Minute))
+
 	withinDeadline(t, "the second backupOnce", func() { gameAgent.backupOnce(t.Context()) })
 
 	if _, retried := store.counts(); retried != 2 {
 		t.Errorf("delete requests after the second backup = %d, want 2", retried)
+	}
+}
+
+// TestBackupInterval verifies the interval resolution: the configured
+// interval, the default of 5 minutes and the test override.
+func TestBackupInterval(t *testing.T) {
+	t.Parallel()
+
+	gameAgent, err := New(logr.Discard(), Options{
+		SaveDir:  t.TempDir(),
+		CacheDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("could not create the agent: %v", err)
+	}
+
+	if got := gameAgent.backupInterval(nil); got != defaultBackupPeriod {
+		t.Errorf("backupInterval(nil) = %s, want %s", got, defaultBackupPeriod)
+	}
+
+	if got := gameAgent.backupInterval(&BackupSettings{IntervalSeconds: 600}); got != 10*time.Minute {
+		t.Errorf("backupInterval(600) = %s, want 10m", got)
+	}
+
+	override, err := New(logr.Discard(), Options{
+		SaveDir:      t.TempDir(),
+		CacheDir:     t.TempDir(),
+		BackupPeriod: backupTestPeriod,
+	})
+	if err != nil {
+		t.Fatalf("could not create the agent: %v", err)
+	}
+
+	if got := override.backupInterval(&BackupSettings{IntervalSeconds: 600}); got != backupTestPeriod {
+		t.Errorf("backupInterval with an override = %s, want %s", got, backupTestPeriod)
+	}
+}
+
+// TestAgentSkipsTheBackupOfAnUnchangedSave verifies that a save file that
+// did not change since the last successful upload is skipped, also after
+// a restart of the agent, and that a change of the save triggers the next
+// upload.
+func TestAgentSkipsTheBackupOfAnUnchangedSave(t *testing.T) {
+	t.Parallel()
+
+	server, capture := newUploadCaptureServer(t)
+
+	gameAgent := newBackupTestAgent(t, server.URL)
+
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, testSaveContent, time.Now())
+
+	withinDeadline(t, "the first backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 1 {
+		t.Fatalf("uploads = %d, want 1 for the first backup", got)
+	}
+
+	withinDeadline(t, "the unchanged backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 1 {
+		t.Errorf("uploads = %d, want 1: an unchanged save must be skipped", got)
+	}
+
+	// A new agent on the same save volume still knows the fingerprint.
+	restarted := newUploaderTestAgent(t, gameAgent.saveDir, server.URL)
+
+	withinDeadline(t, "the backupOnce after a restart", func() { restarted.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 1 {
+		t.Errorf("uploads = %d after a restart, want 1: the fingerprint must survive", got)
+	}
+
+	// Same size and mtime, different content size: a rewritten save counts
+	// as changed.
+	info, err := os.Stat(filepath.Join(gameAgent.savesDir(), saveFileName))
+	if err != nil {
+		t.Fatalf("could not stat the save file: %v", err)
+	}
+
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, "a newer world", info.ModTime())
+
+	withinDeadline(t, "the backupOnce after a size change", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 2 {
+		t.Errorf("uploads = %d after a size change, want 2", got)
+	}
+
+	// A newer mtime with the same content also counts as changed.
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, "a newer world", time.Now().Add(time.Minute))
+
+	withinDeadline(t, "the backupOnce after an mtime change", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 3 {
+		t.Errorf("uploads = %d after an mtime change, want 3", got)
+	}
+}
+
+// TestAgentBacksUpAfterTheBackupDestinationChanges verifies that a state
+// recorded for another bucket never skips the upload of the new one.
+func TestAgentBacksUpAfterTheBackupDestinationChanges(t *testing.T) {
+	t.Parallel()
+
+	server, capture := newUploadCaptureServer(t)
+
+	gameAgent := newBackupTestAgent(t, server.URL)
+
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, testSaveContent, time.Now())
+
+	withinDeadline(t, "the first backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 1 {
+		t.Fatalf("uploads = %d, want 1 for the first backup", got)
+	}
+
+	settings := backupSettings(server.URL)
+	settings.Bucket = "another-bucket"
+
+	otherUploader, err := newUploader(t.Context(), settings)
+	if err != nil {
+		t.Fatalf("newUploader() error = %v", err)
+	}
+
+	gameAgent.setUploader(otherUploader, backupTestPeriod)
+
+	withinDeadline(t, "the backupOnce for another bucket", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 2 {
+		t.Errorf("uploads = %d for another bucket, want 2", got)
+	}
+}
+
+// TestAgentBackupDoesNotRecordAFailedUpload verifies that a failed upload
+// leaves no fingerprint, so the next backup retries the same save.
+func TestAgentBackupDoesNotRecordAFailedUpload(t *testing.T) {
+	t.Parallel()
+
+	failingServer, attempts := newFailingUploadServer(t)
+
+	gameAgent := newBackupTestAgent(t, failingServer.URL)
+
+	writeSaveFile(t, gameAgent.savesDir(), saveFileName, testSaveContent, time.Now())
+
+	withinDeadline(t, "the failing backupOnce", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := attempts(); got == 0 {
+		t.Error("the failing endpoint received no upload attempt")
+	}
+
+	state, err := loadBackupState(gameAgent.saveDir)
+	if err != nil {
+		t.Fatalf("loadBackupState() error = %v", err)
+	}
+
+	if state != nil {
+		t.Errorf("backup state = %+v, want none after a failed upload", state)
+	}
+
+	server, capture := newUploadCaptureServer(t)
+
+	upload, err := newUploader(t.Context(), backupSettings(server.URL))
+	if err != nil {
+		t.Fatalf("newUploader() error = %v", err)
+	}
+
+	gameAgent.setUploader(upload, backupTestPeriod)
+
+	withinDeadline(t, "the backupOnce after the failure", func() { gameAgent.backupOnce(t.Context()) })
+
+	if got := capture.count(); got != 1 {
+		t.Errorf("uploads = %d after the failed attempt, want 1", got)
+	}
+}
+
+// TestBackupStateRoundTrip verifies the persisted backup state: a missing
+// file loads as nil and an unreadable one is an error.
+func TestBackupStateRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	state, err := loadBackupState(dir)
+	if err != nil {
+		t.Fatalf("loadBackupState() error = %v", err)
+	}
+
+	if state != nil {
+		t.Errorf("loadBackupState() = %+v, want nil without a state file", state)
+	}
+
+	want := &backupState{
+		EndpointURL: testBackupEndpointURL,
+		Bucket:      backupBucket,
+		Save: &saveFingerprint{
+			Name:             saveFileName,
+			ModifiedUnixNano: 123456789,
+			Size:             42,
+		},
+	}
+
+	err = saveBackupState(dir, want)
+	if err != nil {
+		t.Fatalf("saveBackupState() error = %v", err)
+	}
+
+	loaded, err := loadBackupState(dir)
+	if err != nil {
+		t.Fatalf("loadBackupState() error = %v", err)
+	}
+
+	if loaded == nil || loaded.EndpointURL != want.EndpointURL || loaded.Bucket != want.Bucket ||
+		loaded.Save == nil || *loaded.Save != *want.Save {
+		t.Errorf("loadBackupState() = %+v, want %+v", loaded, want)
+	}
+}
+
+// TestBackupStateCorrupt verifies that an unreadable state file is an
+// error, so the caller logs it and uploads the save again.
+func TestBackupStateCorrupt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	err := os.WriteFile(filepath.Join(dir, backupStateFileName), []byte("{"), privateFileMode)
+	if err != nil {
+		t.Fatalf("could not write the corrupt state: %v", err)
+	}
+
+	_, err = loadBackupState(dir)
+	if err == nil {
+		t.Error("loadBackupState() of a corrupt state succeeded, want an error")
 	}
 }
