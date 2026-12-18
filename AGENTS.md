@@ -241,10 +241,10 @@ README.md).
   starts and stays up during a drain, so a refused connection means a stuck agent. Three
   failures in a row make the kubelet restart the container.
 - **The chart's defaults are installable**: `image.tag` is empty by default and `_helpers.tpl`
-  resolves it to `v` plus `Chart.appVersion` — the image tag of the chart's own release
-  (`v0.3.0` for `appVersion: 0.3.0`), rather than `latest` or `master`, which follow the
-  branch; `config.leaderElection: true` together with `deploymentStrategy: RollingUpdate`,
-  so exactly one of the two manager Pods of a rollout reconciles. `imagePullSecrets` holds
+  resolves it to `v` plus `Chart.appVersion` — the image tag of the chart's own release —
+  rather than `latest` or `master`, which follow the branch; `config.leaderElection: true`
+  together with `deploymentStrategy: RollingUpdate`, so exactly one of the two manager Pods
+  of a rollout reconciles. `imagePullSecrets` holds
   the Secrets of the manager Pod and `spec.agent.imagePullSecrets` the ones of the agent
   Pods: an image in a private registry needs **both**.
 - **`leaveTimeoutSeconds: 0` waits for nobody** and sends SIGINT at once. Only a
