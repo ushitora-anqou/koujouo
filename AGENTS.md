@@ -242,7 +242,7 @@ README.md).
   failures in a row make the kubelet restart the container.
 - **The chart's defaults are installable**: `image.tag` is empty by default and `_helpers.tpl`
   resolves it to `v` plus `Chart.appVersion` — the image tag of the chart's own release
-  (`v0.2.1` for `appVersion: 0.2.1`), rather than `latest` or `master`, which follow the
+  (`v0.3.0` for `appVersion: 0.3.0`), rather than `latest` or `master`, which follow the
   branch; `config.leaderElection: true` together with `deploymentStrategy: RollingUpdate`,
   so exactly one of the two manager Pods of a rollout reconciles. `imagePullSecrets` holds
   the Secrets of the manager Pod and `spec.agent.imagePullSecrets` the ones of the agent

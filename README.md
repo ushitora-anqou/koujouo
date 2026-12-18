@@ -591,8 +591,8 @@ helm upgrade --install koujouo "koujouo-${VERSION}.tgz" -n koujouo-system --crea
 
 The release keeps the `v` on the image tag (`ghcr.io/ushitora-anqou/koujouo:v0.1.0`)
 while the chart carries the version without it. The chart defaults `image.tag`
-to the image of its own release, the `v` plus `appVersion` (`v0.2.1` for
-`appVersion: 0.2.1`), so `--set image.tag=${TAG}` only names that image
+to the image of its own release, the `v` plus `appVersion` (`v0.3.0` for
+`appVersion: 0.3.0`), so `--set image.tag=${TAG}` only names that image
 explicitly; leaving the tag empty runs the image built for the chart's release
 instead of `latest`, the image of `master`. Override `image.repository` as well
 when you pull the image from your own registry (see

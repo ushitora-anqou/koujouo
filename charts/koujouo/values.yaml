@@ -18,7 +18,7 @@ image:
   # controllerImage, so the agent StatefulSets run it as well.
   repository: ghcr.io/ushitora-anqou/koujouo
   # The image tag. Empty uses the image of the chart's own release: `v`
-  # plus Chart.appVersion (`v0.2.1` for appVersion 0.2.1), the tag a `v*`
+  # plus Chart.appVersion (`v0.3.0` for appVersion 0.3.0), the tag a `v*`
   # release pushes. `latest` follows `master` and may not match the chart.
   tag: ""
   pullPolicy: IfNotPresent
