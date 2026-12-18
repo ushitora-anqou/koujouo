@@ -84,6 +84,11 @@ type persistedState struct {
 	Config       *Config `json:"config,omitempty"`
 	RconPort     int     `json:"rconPort,omitempty"`
 	RconPassword string  `json:"rconPassword,omitempty"`
+
+	// Suspended records that the server was suspended through the stop RPC
+	// and has not started its game again yet. It drives the one-time
+	// Discord notification when the game resumes.
+	Suspended bool `json:"suspended,omitempty"`
 }
 
 // configsEqual reports whether two configurations carry the same

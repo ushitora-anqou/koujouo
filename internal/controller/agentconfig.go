@@ -530,18 +530,28 @@ func (r *FactorioServerReconciler) appendGameConfigFiles(
 	return nil
 }
 
+// resolveDiscordWebhookURL returns the Discord webhook URL of server, or
+// an empty string when notifications are disabled. It reads the
+// referenced Secret through APIReader like every other spec reference.
+func (r *FactorioServerReconciler) resolveDiscordWebhookURL(
+	ctx context.Context,
+	server *koujouoanqounetv1.FactorioServer,
+) (string, error) {
+	notification := server.Spec.Notification
+	if notification == nil || notification.DiscordWebhookURL == nil {
+		return "", nil
+	}
+
+	return r.readSecretKey(ctx, server.Namespace, notification.DiscordWebhookURL)
+}
+
 // appendNotification resolves spec.notification into the config.
 func (r *FactorioServerReconciler) appendNotification(
 	ctx context.Context,
 	server *koujouoanqounetv1.FactorioServer,
 	config *agentConfig,
 ) error {
-	notification := server.Spec.Notification
-	if notification == nil || notification.DiscordWebhookURL == nil {
-		return nil
-	}
-
-	webhookURL, err := r.readSecretKey(ctx, server.Namespace, notification.DiscordWebhookURL)
+	webhookURL, err := r.resolveDiscordWebhookURL(ctx, server)
 	if err != nil {
 		return err
 	}

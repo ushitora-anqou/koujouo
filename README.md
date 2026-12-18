@@ -420,6 +420,12 @@ Set `.spec.suspend: true`. The agent stops the game gracefully, then the
 controller deletes the StatefulSet. The PersistentVolumeClaim and the save
 stay. Set it back to `false` to start the server again on the same save.
 
+When a Discord webhook is configured, the controller posts `Server suspended`
+once the StatefulSet is deleted, and the agent posts `Server resumed` once
+the game runs again after the suspension. Both posts are best effort: a
+failed notification is only logged and never blocks the suspension or the
+resume.
+
 **Update the controller**
 
 The agent binary ships in the controller image. When a newer controller image

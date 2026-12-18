@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package agent
+// Package notify posts messages to a Discord webhook.
+package notify
 
 import (
 	"bytes"
@@ -35,22 +36,22 @@ const (
 	notifyRequestTimeout = 10 * time.Second
 )
 
-// notifier posts messages to a Discord webhook. A nil notifier or an
+// Notifier posts messages to a Discord webhook. A nil Notifier or an
 // empty webhook URL disables notifications.
-type notifier struct {
+type Notifier struct {
 	client     *http.Client
 	webhookURL string
 	backoff    time.Duration
 }
 
-// newNotifier returns a notifier for the webhook URL, or nil when the
-// URL is empty.
-func newNotifier(webhookURL string, client *http.Client) *notifier {
+// New returns a Notifier for the webhook URL, or nil when the URL is
+// empty.
+func New(webhookURL string, client *http.Client) *Notifier {
 	if webhookURL == "" {
 		return nil
 	}
 
-	return &notifier{
+	return &Notifier{
 		client:     client,
 		webhookURL: webhookURL,
 		backoff:    notifyBackoffBase,
@@ -64,7 +65,7 @@ type webhookBody struct {
 }
 
 // Send posts content to the webhook, retrying on 429 and 5xx.
-func (n *notifier) Send(ctx context.Context, content string) error {
+func (n *Notifier) Send(ctx context.Context, content string) error {
 	if n == nil {
 		return nil
 	}
@@ -99,7 +100,7 @@ func (n *notifier) Send(ctx context.Context, content string) error {
 
 // post sends one webhook request and reports whether it failed with a
 // retryable status.
-func (n *notifier) post(ctx context.Context, encoded []byte) error {
+func (n *Notifier) post(ctx context.Context, encoded []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, notifyRequestTimeout)
 	defer cancel()
 

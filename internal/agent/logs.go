@@ -25,6 +25,8 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+
+	"github.com/ushitora-anqou/koujouo/internal/notify"
 )
 
 // playerEventKind describes a parsed player event of the game output.
@@ -106,7 +108,7 @@ func copyGameOutput(
 	log logr.Logger,
 	reader io.Reader,
 	stream string,
-	notifier func() *notifier,
+	notifier func() *notify.Notifier,
 ) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, gameOutputBufferLength), gameOutputMaxLineLength)
@@ -163,7 +165,7 @@ func sendGameOutputNotifications(
 	ctx context.Context,
 	log logr.Logger,
 	events <-chan gameOutputNotification,
-	notifier func() *notifier,
+	notifier func() *notify.Notifier,
 ) {
 	for event := range events {
 		err := notifier().Send(ctx, event.message)

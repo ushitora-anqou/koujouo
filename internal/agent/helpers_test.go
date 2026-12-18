@@ -29,15 +29,13 @@ import (
 
 	"github.com/go-logr/logr"
 
+	"github.com/ushitora-anqou/koujouo/internal/notify"
 	rpcapi "github.com/ushitora-anqou/koujouo/rpc"
 )
 
 // Test helpers shared by the agent unit tests.
 const (
-	httpStatusNoContent     = http.StatusNoContent
-	httpStatusInternalError = http.StatusInternalServerError
-	httpStatusNotFound      = http.StatusNotFound
-	testBackoff             = time.Millisecond
+	httpStatusNoContent = http.StatusNoContent
 
 	// testGameVersion is the game version used across the agent tests.
 	testGameVersion = "2.1.24"
@@ -64,12 +62,6 @@ func stringReader(content string) io.Reader {
 // would slow the tests down.
 func testHTTPClient() *http.Client {
 	return &http.Client{Timeout: 5 * time.Second}
-}
-
-// webhookRequest is one captured webhook post.
-type webhookRequest struct {
-	body        string
-	contentType string
 }
 
 // webhookStatusOf returns the status of the call-th request, repeating
@@ -111,45 +103,14 @@ func newCapturingWebhook(t *testing.T, statuses ...int) (*httptest.Server, chan 
 	return server, requests
 }
 
-// newCapturingWebhookDetailed also captures the content type of the
-// requests.
-func newCapturingWebhookDetailed(t *testing.T, statuses ...int) (*httptest.Server, chan webhookRequest) {
-	t.Helper()
-
-	requests := make(chan webhookRequest, 16)
-
-	call := 0
-
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			t.Errorf("could not read the webhook request body: %v", err)
-		}
-
-		requests <- webhookRequest{body: string(body), contentType: request.Header.Get("Content-Type")}
-
-		writer.WriteHeader(webhookStatusOf(statuses, call))
-
-		call++
-	}))
-
-	t.Cleanup(server.Close)
-
-	return server, requests
-}
-
 // discordMessage returns the JSON body of a Discord notification.
 func discordMessage(content string) string {
 	return `{"content":"` + content + `","username":"Factorio"}`
 }
 
-// testNotifier returns a notifier for the test webhook without a
-// noticeable retry backoff.
-func testNotifier(webhookURL string) *notifier {
-	notify := newNotifier(webhookURL, testHTTPClient())
-	notify.backoff = testBackoff
-
-	return notify
+// testNotifier returns a notifier for the test webhook.
+func testNotifier(webhookURL string) *notify.Notifier {
+	return notify.New(webhookURL, testHTTPClient())
 }
 
 // assertNotification waits for one notification and compares it.

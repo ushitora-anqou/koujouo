@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +48,7 @@ import (
 
 	koujouoanqounetv1 "github.com/ushitora-anqou/koujouo/api/v1"
 	"github.com/ushitora-anqou/koujouo/internal/controller/resources"
+	"github.com/ushitora-anqou/koujouo/internal/notify"
 	rpcapi "github.com/ushitora-anqou/koujouo/rpc"
 )
 
@@ -66,6 +68,10 @@ const (
 
 	// eventAction is the action recorded on FactorioServer events.
 	eventAction = "Reconcile"
+
+	// notifySuspendedMessage is the Discord message posted once a server
+	// has stopped and its StatefulSet is gone.
+	notifySuspendedMessage = "Server suspended"
 
 	// defaultMaxConcurrentReconciles is how many FactorioServers are
 	// reconciled at the same time.
@@ -106,6 +112,10 @@ type FactorioServerReconciler struct {
 
 	// Dialer connects to the agent pods. Defaults to &TCPAgentDialer{}.
 	Dialer AgentDialer
+
+	// HTTPClient issues the Discord notifications. Defaults to a plain
+	// client.
+	HTTPClient *http.Client
 
 	// GameVersionResolver resolves the latest stable Factorio release for
 	// a FactorioServer without spec.gameVersion. Defaults to querying
@@ -494,12 +504,46 @@ func (r *FactorioServerReconciler) reconcileSuspended(
 
 	log.Info("Deleted StatefulSet", "name", server.Name)
 	r.recordEvent(server, "StatefulSetDeleted", "Deleted StatefulSet "+server.Name+" for suspension")
+	r.notifyDiscord(ctx, log, server, notifySuspendedMessage)
 
 	err = r.patchStatus(ctx, server, func(status *koujouoanqounetv1.FactorioServerStatus) {
 		syncSuspendedStatus(status, server.Generation)
 	})
 
 	return ctrl.Result{}, err
+}
+
+// notifyDiscord posts one best-effort Discord notification about a state
+// change of server. A server without a notification configuration, or
+// whose webhook URL cannot be resolved, sends nothing; a failed post is
+// logged and never fails the reconcile. The post runs in the background,
+// so a slow or unreachable webhook cannot hold the reconcile back.
+func (r *FactorioServerReconciler) notifyDiscord(
+	ctx context.Context,
+	log logr.Logger,
+	server *koujouoanqounetv1.FactorioServer,
+	message string,
+) {
+	webhookURL, err := r.resolveDiscordWebhookURL(ctx, server)
+	if err != nil {
+		log.Error(err, "Could not resolve the Discord webhook URL for the notification")
+
+		return
+	}
+
+	notifier := notify.New(webhookURL, r.httpClient())
+	if notifier == nil {
+		return
+	}
+
+	postCtx := context.WithoutCancel(ctx)
+
+	go func() {
+		err := notifier.Send(postCtx, message)
+		if err != nil {
+			log.Error(err, "Could not notify Discord", "message", message)
+		}
+	}()
 }
 
 // stopAgentOfPod asks the agent of pod to stop the game gracefully. The
@@ -1180,4 +1224,13 @@ func (r *FactorioServerReconciler) retryInterval() time.Duration {
 	}
 
 	return defaultRetryInterval
+}
+
+// httpClient returns the client that posts Discord notifications.
+func (r *FactorioServerReconciler) httpClient() *http.Client {
+	if r.HTTPClient != nil {
+		return r.HTTPClient
+	}
+
+	return http.DefaultClient
 }

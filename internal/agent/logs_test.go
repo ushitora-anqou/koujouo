@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/ushitora-anqou/koujouo/internal/notify"
 )
 
 // Timeout of the output reader tests, which must never hang on a game
@@ -95,11 +97,10 @@ func TestCopyGameOutput(t *testing.T) {
 
 	server, requests := newCapturingWebhook(t, httpStatusNoContent)
 
-	notify := newNotifier(server.URL, testHTTPClient())
-	notify.backoff = testBackoff
+	notifier := notify.New(server.URL, testHTTPClient())
 
 	copyGameOutput(t.Context(), logr.Discard(), stringReader(gameOutputFixture), streamStdout,
-		func() *notifier { return notify })
+		func() *notify.Notifier { return notifier })
 
 	assertNotification(t, requests, discordMessage("anqou joined the game"))
 	assertNotification(t, requests, discordMessage("anqou left the game"))
@@ -185,7 +186,7 @@ func TestCopyGameOutputHandlesLongLines(t *testing.T) {
 	go func() {
 		defer close(streamDone)
 
-		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notifier { return nil })
+		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notify.Notifier { return nil })
 	}()
 
 	writeErr := make(chan error, 1)
@@ -260,8 +261,7 @@ func TestCopyGameOutputDoesNotBlockOnASlowWebhook(t *testing.T) {
 
 	server, release := newStalledWebhook(t)
 
-	notify := newNotifier(server.URL, testHTTPClient())
-	notify.backoff = testBackoff
+	notifier := notify.New(server.URL, testHTTPClient())
 
 	reader, writer := io.Pipe()
 
@@ -270,7 +270,7 @@ func TestCopyGameOutputDoesNotBlockOnASlowWebhook(t *testing.T) {
 	go func() {
 		defer close(streamDone)
 
-		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notifier { return notify })
+		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notify.Notifier { return notifier })
 	}()
 
 	writeErr := make(chan error, 1)
@@ -335,7 +335,7 @@ func TestCopyGameOutputDiscardsTheRestOfAnOverlongStream(t *testing.T) {
 	go func() {
 		defer close(streamDone)
 
-		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notifier { return nil })
+		copyGameOutput(t.Context(), logr.Discard(), reader, streamStdout, func() *notify.Notifier { return nil })
 	}()
 
 	writeErr := make(chan error, 1)

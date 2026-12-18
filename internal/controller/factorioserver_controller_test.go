@@ -1416,6 +1416,7 @@ func newTestReconciler(agent *fakeAgentServer) *controller.FactorioServerReconci
 		Dialer: &fakeAgentDialer{
 			agent: agent,
 		},
+		HTTPClient:                newDiscardingHTTPClient(),
 		Recorder:                  newFakeEventRecorder(),
 		PollInterval:              testPollInterval,
 		RetryInterval:             testRetryInterval,

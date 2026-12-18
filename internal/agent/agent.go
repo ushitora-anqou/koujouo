@@ -36,6 +36,7 @@ import (
 
 	"github.com/go-logr/logr"
 
+	"github.com/ushitora-anqou/koujouo/internal/notify"
 	"github.com/ushitora-anqou/koujouo/internal/version"
 	rpcapi "github.com/ushitora-anqou/koujouo/rpc"
 )
@@ -58,6 +59,10 @@ const (
 	resumeRetryAttempts = 3
 	resumeRetryBackoff  = 2 * time.Second
 )
+
+// notifyResumedMessage is the Discord message posted when the game starts
+// again after a suspension.
+const notifyResumedMessage = "Server resumed"
 
 // Agent errors.
 var (
@@ -175,6 +180,11 @@ type Agent struct {
 	rconPassword string
 	loopsCancel  context.CancelFunc
 
+	// suspended records that the server was suspended through the stop RPC
+	// and has not started its game again yet. It guards the one-time
+	// "Server resumed" notification and is persisted in the state file.
+	suspended bool
+
 	// terminating is set before Shutdown waits for the lifecycle lock,
 	// so a configure that is still in flight stops before it starts the
 	// game again. It is atomic because Shutdown sets it while the
@@ -197,7 +207,7 @@ type Agent struct {
 	// which the output readers and the backup loop read concurrently
 	// with a lifecycle operation.
 	liveMu   sync.Mutex
-	notifier *notifier
+	notifier *notify.Notifier
 	backup   *uploader
 
 	// backupPeriod is the interval of the periodic backup uploads,
@@ -407,7 +417,7 @@ func (a *Agent) Stop(ctx context.Context, call rpcapi.Agent_stop) error {
 	// save are in progress; see Configure.
 	call.Go()
 
-	err = a.stop(ctx)
+	err = a.suspend(ctx)
 	if err != nil {
 		return fmt.Errorf("could not stop the game: %w", err)
 	}
@@ -524,6 +534,8 @@ func (a *Agent) resumeUpgraded(ctx context.Context, pid int, stdoutFd, stderrFd 
 	a.game = game
 	a.players = 0
 
+	resumed := state != nil && state.Suspended
+
 	if state != nil && state.Config != nil {
 		a.applyRuntimeSettingsLocked(ctx, state)
 	}
@@ -532,6 +544,17 @@ func (a *Agent) resumeUpgraded(ctx context.Context, pid int, stdoutFd, stderrFd 
 	a.watchGame(game)
 	a.startLoopsLocked(ctx)
 	a.setPhaseLocked(rpcapi.Phase_running)
+
+	if resumed {
+		a.suspended = false
+
+		err = a.persistStateLocked()
+		if err != nil {
+			a.log.Error(err, "Could not persist the agent state")
+		}
+
+		a.notifyResumed(ctx)
+	}
 
 	a.log.Info("Resumed the game after an agent upgrade", "pid", pid, "gameVersion", a.gameVersionLocked())
 
@@ -552,7 +575,17 @@ func (a *Agent) resumeFromState(ctx context.Context) {
 		return
 	}
 
-	if state == nil || state.Config == nil {
+	if state == nil {
+		a.log.Info("No cached configuration found, waiting for the controller")
+
+		return
+	}
+
+	a.mu.Lock()
+	a.suspended = state.Suspended
+	a.mu.Unlock()
+
+	if state.Config == nil {
 		a.log.Info("No cached configuration found, waiting for the controller")
 
 		return
@@ -627,7 +660,7 @@ func (a *Agent) applyRuntimeSettingsLocked(ctx context.Context, state *persisted
 // applyLiveSettingsLocked switches to the settings of config that need
 // no game restart. It must be called with the lifecycle lock held.
 func (a *Agent) applyLiveSettingsLocked(ctx context.Context, config *Config) {
-	a.setNotifier(newNotifier(config.DiscordWebhookURL, a.httpClient))
+	a.setNotifier(notify.New(config.DiscordWebhookURL, a.httpClient))
 	a.setUploader(a.uploaderFor(ctx, config.Backup), a.backupInterval(config.Backup))
 }
 
@@ -738,12 +771,19 @@ func (a *Agent) applyConfigLocked(ctx context.Context, config *Config) error {
 
 	a.startLoopsLocked(ctx)
 
+	resumed := a.suspended
+	a.suspended = false
+
 	err = a.persistStateLocked()
 	if err != nil {
 		a.log.Error(err, "Could not persist the agent state")
 	}
 
 	a.setPhaseLocked(rpcapi.Phase_running)
+
+	if resumed {
+		a.notifyResumed(ctx)
+	}
 
 	return nil
 }
@@ -1079,15 +1119,15 @@ func (a *Agent) setPlayersLocked(players uint16) {
 }
 
 // setNotifier switches the notifier the output readers use.
-func (a *Agent) setNotifier(notify *notifier) {
+func (a *Agent) setNotifier(notifier *notify.Notifier) {
 	a.liveMu.Lock()
 	defer a.liveMu.Unlock()
 
-	a.notifier = notify
+	a.notifier = notifier
 }
 
 // currentNotifier returns the notifier to use for a new event.
-func (a *Agent) currentNotifier() *notifier {
+func (a *Agent) currentNotifier() *notify.Notifier {
 	a.liveMu.Lock()
 	defer a.liveMu.Unlock()
 
@@ -1172,6 +1212,54 @@ func (a *Agent) stop(ctx context.Context) error {
 	defer a.mu.Unlock()
 
 	return a.stopLocked(ctx)
+}
+
+// suspend stops the game for a suspension of the server: it stops and
+// saves the game like stop and then records the suspension in the state
+// file, so the agent that starts the game again notifies Discord once. It
+// backs the stop RPC; the stops of a game version change and of a Pod
+// termination leave the marker down.
+func (a *Agent) suspend(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	err := a.stopLocked(ctx)
+	if err != nil {
+		return err
+	}
+
+	if a.suspended {
+		return nil
+	}
+
+	a.suspended = true
+
+	err = a.persistStateLocked()
+	if err != nil {
+		a.log.Error(err, "Could not persist the agent state")
+	}
+
+	return nil
+}
+
+// notifyResumed posts the one-time Discord message of a server that
+// started its game again after a suspension. The post runs in the
+// background and a failure is only logged, so a slow or broken webhook
+// never holds back the game start.
+func (a *Agent) notifyResumed(ctx context.Context) {
+	notifier := a.currentNotifier()
+	if notifier == nil {
+		return
+	}
+
+	postCtx := context.WithoutCancel(ctx)
+
+	go func() {
+		err := notifier.Send(postCtx, notifyResumedMessage)
+		if err != nil {
+			a.log.Error(err, "Could not notify Discord", "message", notifyResumedMessage)
+		}
+	}()
 }
 
 // requireToken verifies the token a state-changing RPC call carries.
@@ -1403,6 +1491,7 @@ func (a *Agent) persistStateLocked() error {
 		Config:       a.config,
 		RconPort:     a.rconPort,
 		RconPassword: a.rconPassword,
+		Suspended:    a.suspended,
 	})
 	if err != nil {
 		return fmt.Errorf("could not persist the agent state: %w", err)
@@ -1428,6 +1517,19 @@ func (a *Agent) setPhaseLocked(phase rpcapi.Phase) {
 // apply to the running game.
 func (c *Config) needsRestart(other *Config) bool {
 	return c.GameVersion != other.GameVersion || !slices.Equal(c.Files, other.Files)
+}
+
+// sleepContext sleeps for duration, or returns early when ctx is done.
+func sleepContext(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("could not wait before the retry: %w", ctx.Err())
+	case <-timer.C:
+		return nil
+	}
 }
 
 // execSyscall executes the binary, replacing this process.

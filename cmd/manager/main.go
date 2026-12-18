@@ -271,6 +271,7 @@ func run(cfg managerConfig, setupLog logr.Logger) error {
 		AgentBinaryPath:           "",  // The agent binary of the controller image.
 		GameVersionResolver:       nil, // Queries factorio.com for the latest stable release.
 		Dialer:                    &controller.TCPAgentDialer{},
+		HTTPClient:                nil, // A plain client posts the Discord notifications.
 		Recorder:                  mgr.GetEventRecorder("factorioserver"),
 		PollInterval:              0,
 		RetryInterval:             0,

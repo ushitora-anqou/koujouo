@@ -167,7 +167,7 @@ _, err = client.PutObject(ctx, &s3.PutObjectInput{
 
 ### 1.5 Discord webhook — 標準 `net/http`（ライブラリ追加なし）
 
-Discord の Execute Webhook API は `POST {webhook URL}` に `{"content": "...", "username": "Factorio"}` という JSON を `Content-Type: application/json` で送るだけ（公式ドキュメント確認済み）。discordgo 等のボット用ライブラリは過剰。429/5xx 時のリトライ（3 回、指数バックオフ）のみ自前実装する。
+Discord の Execute Webhook API は `POST {webhook URL}` に `{"content": "...", "username": "Factorio"}` という JSON を `Content-Type: application/json` で送るだけ（公式ドキュメント確認済み）。discordgo 等のボット用ライブラリは過剰。429/5xx 時のリトライ（3 回、指数バックオフ）のみ自前実装する。実装は `internal/notify` に置き、agent（[JOIN]/[LEAVE] と `Server resumed`）と controller（`Server suspended`）が共有する。投稿は非同期のベストエフォートで、失敗しても suspend やゲーム起動は妨げない。
 
 ### 1.6 依存追加まとめ
 
@@ -787,9 +787,11 @@ internal/agent/
   upgrade.go               新規  ByteStream 受信、sha256 検証、reexec(execve(2)、
                                   KOUJOUO_FACTORIO_PID 環境変数で pid 引き継ぎ)
   logs.go                  新規  [JOIN]/[LEAVE] パース、agent ログへのミラー
-  notify.go                新規  Discord webhook POST（リトライ付き）
   backup.go                新規  backupLoop（1 時間毎 + graceful stop 後）、S3 PutObject
   rcon.go                  新規  gorcon の薄ラッパ（PlayersOnline/Chat）
+
+internal/notify/
+  notify.go                新規  Discord webhook POST（リトライ付き）。agent と controller が共有
 
 charts/koujouo/
   Chart.yaml               新規  apiVersion v2 / type application / version 0.2.1 / appVersion "0.2.1"
@@ -852,6 +854,8 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 **ゲーム出力の読み取り**: `copyGameOutput` は行単位で agent ログに写し、`[JOIN]` / `[LEAVE]` を Discord へ流す。読み取りがゲームの書き込みを止めないことが最優先なので、(a) `bufio.Scanner` のバッファを 64 KiB から開始し 1 MiB の行まで受け付け、(b) scanner が諦めた残りを `io.Copy(io.Discard, reader)` で読み捨て、(c) 通知は容量 64 のキューと送信ゴルーチンに分離し、キューが溢れたら通知を捨てる（webhook が詰まってもゲームを止めない）。
 
+**suspend / suspend 解除の Discord 通知**: controller は `reconcileSuspended` で StatefulSet の削除に成功した後、通知設定があれば `Server suspended` を非同期で 1 回投稿する（StatefulSet が無い「すでに suspend 済み」の経路では投稿しない）。agent は `stop` RPC の成功時に `agent-state.json` の `suspended` マーカーを保存し、その後のゲーム起動成功時に `Server resumed` を 1 回投稿してマーカーを消す（キャッシュからの resume、`configure` での起動、in-place アップグレードでの adopt のいずれも対象）。どちらも失敗はログのみで、suspend や起動の成否には影響させない。webhook 未設定・Secret の解決失敗・webhook の拒否（4xx）でも suspend / 起動はそのまま成功する。
+
 **save volume の権限**: pod に `fsGroup: 65532` を付ける。root 所有の volume を払い出す CSI でも、nonroot の agent が書き込れるようにするため。
 
 **Secret の読み方**: controller は参照された ConfigMap/Secret を `APIReader`（キャッシュなし）で読む。数が少なく cluster-wide watch も不要で、manager のキャッシュに Secret を残さずに済む。読み取った値は `Config` 構造体で agent へ RPC で渡し、Pod には mount しない（§3.1）。
@@ -869,7 +873,8 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 | ログパース | `internal/agent/logs.go` | `[JOIN] anqou joined the game` / `[LEAVE] ... left the game` の正規表現（実ログの形式に対するテーブルテスト）。加えて出力読み取りが止まらないこと: 64 KiB を超える長い行（`TestCopyGameOutputHandlesLongLines`）、応答しない webhook（`TestCopyGameOutputDoesNotBlockOnASlowWebhook`）、1 MiB 超の行のあとの読み捨て（`TestCopyGameOutputDiscardsTheRestOfAnOverlongStream`） |
 | graceful stop 状態機械 | `internal/agent/stop.go` | プレイヤー 0 人なら即 SIGINT、1 人以上なら rcon 呼び出し→退出検知/タイムアウト。rcon とプロセスは偽物（interface）。`leaveTimeoutSeconds: 0` は待たない |
 | tar.xz 展開 | `internal/agent/download.go` | 小さな .tar.xz を fixture に展開検証、パストラバーサ (`../`) 拒否 |
-| Discord 投稿 | `internal/agent/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
+| Discord 投稿 | `internal/notify/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
+| suspend / 解除の Discord 通知 | `internal/agent/suspend_notify_test.go` | `stop` RPC が `suspended` マーカーを保存し、次の起動で `Server resumed` を 1 回だけ投稿してマーカーを消す。マーカーなしの再起動や webhook 未設定では投稿しない。失敗した起動はマーカーを維持し、webhook 4xx でもゲームは起動する |
 | S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。インメモリの S3 fake（PutObject / ListObjectsV2 のページング / DeleteObjects）で `retentionCount` を超えた古いキーだけが消えること、未指定なら何も消さないこと、キー形式に合わないオブジェクトを消さないこと、DeleteObjects が拒否されてもアップロードが成立して次のアップロードで削除を再試行すること。未変更セーブ（ファイル名・mtime・size）のスキップと `backup-state.json` による再起動後の維持、宛先変更時の再アップロード、間隔既定値（300 秒）と設定値・テスト上書きの解決。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
 | capnp プロトコル | `rpc/` + `internal/agent` | `net.Pipe` 上で本物の rpc.Serve/NewConn を使い、configure/status/stop/upgrade（小バイナリ）の往復を検証。RPC トークン: `Options.Token` を設定した agent で status はトークン無しで成功し、configure / stop / upgrade は誤ったトークンを拒否し、正しいトークンは通り、`Options.TokenFile` の場合は毎回読み直して書き換え後の値を次の呼び出しが見ること（`TestAgentRejectsAWrongToken`、`TestAgentReadsTheTokenFile`）。`Shutdown` が期限で戻ること（`TestShutdownReturnsWhenTheConfigureHoldsTheLock`）、resume の一時失敗の再試行（`TestResumeRetriesATransientFailure`）。ゲームの異常終了が `Fatal()` に届くこと（`TestAgentReportsACrashedGame`）と、要求された stop が fatal 経路に入らないこと（`TestAgentKeepsAGracefulStopOutOfTheFatalChannel`） |
 | 既定 config.ini | `internal/agent/config.go` | 配信ファイルが空のときに `<saveDir>/config.ini` の `write-data` が saveDir を指すこと、配信された config.ini を上書きしないこと |
@@ -888,6 +893,7 @@ controller のロジックを実際の API server で検証。agent は動かな
 - pod template の変更（`savePersistentVolumeClaimName`、`spec.agent.resources`）で Pod が削除され、新しい template の StatefulSet が残る。image だけの変更では Pod が削除されない。controller が所有しない annotation は保たれる
 - NetworkPolicy: UDP 34197 が任意の送信元、TCP 9550 が manager namespace（`kubernetes.io/metadata.name`）のみ、egress は無制限、suspend しても残る。`ManagerNamespace` が空だと作られない
 - suspend=true → fake agent.stop が呼ばれ、StatefulSet が削除され、PVC が残る。dial が失敗する場合は StatefulSet を消さず reconcile がエラーを返す。Pod が Ready でない場合は stop を呼ばずに削除する
+- suspend 通知（"FactorioServer suspension notifications"）: StatefulSet 削除後に `Server suspended` を 1 回だけ投稿し、再 reconcile では再送しない。通知未設定・webhook URL 空・Secret 欠落・webhook 4xx でも suspend は成功する。active な reconcile では投稿しない
 - `callAgentStop` は `context.WithoutCancel` で呼ぶため reconcile の期限では戻らない（`agentstop_internal_test.go`）。期限で戻すと、ゲームが動いたまま StatefulSet を消すことになる
 - gameVersion 変更 → configure が新しい gameVersion で呼ばれる
 - `spec.gameVersion` 未指定 → stub の最新 stable で configure され、最新が変わると自動で reconfigure、取得失敗時は `GameVersionUnavailable` condition と `RetryInterval` requeue で稼働中のバージョンを維持し、回復後に configure される。明示指定では resolver を呼ばない（`gameversion_test.go`）

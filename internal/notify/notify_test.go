@@ -14,11 +14,100 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package agent //nolint:testpackage // White-box tests exercise the agent internals.
+package notify //nolint:testpackage // White-box tests adjust the retry backoff.
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
+
+const (
+	httpStatusNoContent     = http.StatusNoContent
+	httpStatusInternalError = http.StatusInternalServerError
+	httpStatusNotFound      = http.StatusNotFound
+	testBackoff             = time.Millisecond
+)
+
+// webhookRequest is one captured webhook post.
+type webhookRequest struct {
+	body        string
+	contentType string
+}
+
+// testHTTPClient returns a client without redirects or timeouts that
+// would slow the tests down.
+func testHTTPClient() *http.Client {
+	return &http.Client{Timeout: 5 * time.Second}
+}
+
+// webhookStatusOf returns the status of the call-th request, repeating
+// the last one.
+func webhookStatusOf(statuses []int, call int) int {
+	status := statuses[len(statuses)-1]
+	if call < len(statuses) {
+		status = statuses[call]
+	}
+
+	return status
+}
+
+// newCapturingWebhook serves a Discord-like webhook that answers with
+// the given statuses, one per request (the last one repeats), and
+// captures the request bodies.
+func newCapturingWebhook(t *testing.T, statuses ...int) (*httptest.Server, chan string) {
+	t.Helper()
+
+	requests := make(chan string, 16)
+
+	call := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Errorf("could not read the webhook request body: %v", err)
+		}
+
+		requests <- string(body)
+
+		writer.WriteHeader(webhookStatusOf(statuses, call))
+
+		call++
+	}))
+
+	t.Cleanup(server.Close)
+
+	return server, requests
+}
+
+// newCapturingWebhookDetailed also captures the content type of the
+// requests.
+func newCapturingWebhookDetailed(t *testing.T, statuses ...int) (*httptest.Server, chan webhookRequest) {
+	t.Helper()
+
+	requests := make(chan webhookRequest, 16)
+
+	call := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Errorf("could not read the webhook request body: %v", err)
+		}
+
+		requests <- webhookRequest{body: string(body), contentType: request.Header.Get("Content-Type")}
+
+		writer.WriteHeader(webhookStatusOf(statuses, call))
+
+		call++
+	}))
+
+	t.Cleanup(server.Close)
+
+	return server, requests
+}
 
 // TestNotifierSendPostsBody verifies the request a Discord webhook
 // receives: the JSON body with the Factorio username and the JSON
@@ -29,7 +118,7 @@ func TestNotifierSendPostsBody(t *testing.T) {
 	server, requests := newCapturingWebhookDetailed(t, httpStatusNoContent)
 	defer closeAndDrain(t, requests)
 
-	notify := newNotifier(server.URL, testHTTPClient())
+	notify := New(server.URL, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "anqou joined the game")
@@ -60,7 +149,7 @@ func TestNotifierSendRetries(t *testing.T) {
 		httpStatusInternalError, httpStatusInternalError, httpStatusNoContent)
 	defer closeAndDrain(t, requests)
 
-	notify := newNotifier(server.URL, testHTTPClient())
+	notify := New(server.URL, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "anqou left the game")
@@ -81,7 +170,7 @@ func TestNotifierSendGivesUp(t *testing.T) {
 	server, requests := newCapturingWebhook(t, httpStatusNotFound)
 	defer closeAndDrain(t, requests)
 
-	notify := newNotifier(server.URL, testHTTPClient())
+	notify := New(server.URL, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "hello")
@@ -102,11 +191,25 @@ func TestNotifierSendGivesUp(t *testing.T) {
 func TestNilNotifierSend(t *testing.T) {
 	t.Parallel()
 
-	var notify *notifier
+	var notify *Notifier
 
 	err := notify.Send(t.Context(), "hello")
 	if err != nil {
 		t.Fatalf("Send() error = %v", err)
+	}
+}
+
+// assertNotification waits for one notification and compares it.
+func assertNotification(t *testing.T, requests chan string, want string) {
+	t.Helper()
+
+	select {
+	case got := <-requests:
+		if got != want {
+			t.Errorf("notification body = %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("notification %q never arrived", want)
 	}
 }
 

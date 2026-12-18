@@ -27,6 +27,7 @@ internal/controller/              Reconciliation
   suite_test.go                     envtest setup (fakeagent_test.go: the in-process fake agent)
 internal/agent/                   The agent: game lifecycle, game download, graceful stop, RCON,
                                   Discord notifications, S3 backup, self-upgrade
+internal/notify/                  Discord webhook POST shared by the agent and the controller
 internal/version/version.go       Build version shared by the manager and the agent
 rpc/koujouo.capnp                 Controller <-> agent protocol (edit this)
 rpc/koujouo.capnp.go              Auto-generated (DO NOT EDIT; from `make generate-capnp`)
@@ -112,10 +113,22 @@ the manager → resolve the game version (the explicit `spec.gameVersion`, or th
 release when it is unset) and the referenced ConfigMaps and Secrets and hash the configuration →
 `configure` when the spec generation, the game version or the configuration hash changed →
 patch the status (also with the hash just delivered) → requeue after 30s. `spec.suspend: true`
-calls `stop`, deletes the StatefulSet and keeps the PVC. A game that exits on its own ends the
+calls `stop`, deletes the StatefulSet, posts `Server suspended` and keeps the PVC. A game that exits on its own ends the
 whole agent rather than only the game: the Pod restarts and the new agent resumes the game from
 the cache it left on the save volume (see the next bullet and the known limitations in
 README.md).
+
+- **Discord notifications cover the player events and the suspend transitions**
+  (`internal/notify`). The agent posts a message when a player joins or leaves the game. The
+  controller posts `Server suspended` once `reconcileSuspended` has deleted the StatefulSet: the
+  StatefulSet-not-found path (already suspended) sends nothing, so a repeated reconcile cannot
+  duplicate it, and an unset webhook URL, an unresolvable notification Secret or a rejected post is
+  only logged. The agent records the suspension as `suspended` in `agent-state.json` when the `stop`
+  RPC stops the game, and the next successful game start — the resume from the cached state, the
+  `configure` that starts the game without one, or the game adopted after an in-place agent upgrade —
+  posts `Server resumed` once and clears the marker; the other starts (a game version change, a crash
+  restart, a pod template change) never set it. Both posts run in the background and are best effort:
+  a failure is logged and never fails the reconcile or the game start.
 
 - **A game that exits on its own ends the agent, so the kubelet restarts the Pod**
   (`internal/agent/agent.go`, `cmd/agent/main.go`). `watchGame` reports the exit of a game the
@@ -708,6 +721,8 @@ code:
 | A referenced ConfigMap or Secret that changes reconfigures the agent on the next reconcile (and only then), and a reference that cannot be resolved yet is retried after `RetryInterval` instead of failing the reconcile | `factorioserver_controller_test.go`, "When a referenced ConfigMap or Secret changes" and "When a spec reference cannot be resolved" |
 | A server without `spec.gameVersion` resolves `stable.headless`, follows a newly published stable release automatically, reports a failed lookup in `GameVersionUnavailable` while keeping the running version and retries after `RetryInterval`, and an explicit version bypasses the resolver | `internal/controller/latestversion_internal_test.go`, `internal/controller/gameversion_test.go`, "FactorioServer without spec.gameVersion" |
 | Long game output lines, a webhook that does not answer, an overlong stream that must still be drained | `internal/agent/logs_test.go` |
+| Discord webhook posting: the JSON body and content type, retries on 5xx, no retry on 4xx, and a nil notifier | `internal/notify/notify_test.go` |
+| Suspend / resume Discord notifications: `Server suspended` once after the StatefulSet is deleted (nothing without a notification configuration, an empty webhook URL, a missing Secret or a rejected webhook, and nothing on active reconciles or a repeated suspended reconcile); the agent's persisted `suspended` marker yields exactly one `Server resumed` on the next successful game start (none without the marker or without a webhook, the marker survives a failed start, and a rejected webhook does not stop the game) | `internal/controller/notification_test.go`, "FactorioServer suspension notifications" and `internal/agent/suspend_notify_test.go` |
 | The default `config.ini` of a configuration without `spec.gameConfig`, and the delivered one winning | `internal/agent/config_test.go` |
 | `Shutdown` returning at its deadline while a configure holds the lock, the resume retry of a transient failure, a game that exits on its own reaching `Fatal()` and a graceful stop staying out of it | `internal/agent/agent_test.go` |
 | A failing S3 endpoint and an empty saves directory: the backup is logged and skipped, the loop still ends with its context. An unchanged save file (same name, modification time and size) is skipped across restarts via `backup-state.json`, a changed save or destination uploads again, and a failed upload records no fingerprint. `retentionCount` deletes only the agent's own keys beyond the newest N, keeps everything when unset, ignores foreign keys sharing the prefix, and a refused `DeleteObjects` keeps the upload and is retried by the next upload of a changed save | `internal/agent/backup_test.go` |
