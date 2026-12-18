@@ -108,9 +108,9 @@ func discordMessage(content string) string {
 	return `{"content":"` + content + `","username":"Factorio"}`
 }
 
-// testNotifier returns a notifier for the test webhook.
-func testNotifier(webhookURL string) *notify.Notifier {
-	return notify.New(webhookURL, testHTTPClient())
+// testNotifier returns a notifier for the test webhooks.
+func testNotifier(webhookURLs ...string) *notify.Notifier {
+	return notify.New(webhookURLs, testHTTPClient())
 }
 
 // assertNotification waits for one notification and compares it.

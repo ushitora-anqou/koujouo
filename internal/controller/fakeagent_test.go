@@ -55,6 +55,7 @@ type recordedConfig struct {
 	gameVersion           string
 	fileNames             []string
 	discordWebhookURL     string
+	discordWebhookURLs    []string
 	leaveTimeoutSeconds   int32
 	backupEndpointURL     string
 	backupBucket          string
@@ -194,6 +195,11 @@ func readConfigureArgs(call rpcapi.Agent_configure) (*recordedConfig, error) {
 		}
 	}
 
+	recorded.discordWebhookURLs, err = readDiscordWebhookURLs(config)
+	if err != nil {
+		return nil, err
+	}
+
 	recorded.leaveTimeoutSeconds = config.LeaveTimeoutSeconds()
 
 	err = readBackupSettings(config, recorded)
@@ -207,6 +213,32 @@ func readConfigureArgs(call rpcapi.Agent_configure) (*recordedConfig, error) {
 	}
 
 	return recorded, nil
+}
+
+// readDiscordWebhookURLs reads the Discord webhook URL list of the
+// configure arguments.
+func readDiscordWebhookURLs(config rpcapi.Config) ([]string, error) {
+	if !config.HasDiscordWebhookURLs() {
+		return nil, nil
+	}
+
+	urls, err := config.DiscordWebhookURLs()
+	if err != nil {
+		return nil, fmt.Errorf("could not read the Discord webhook URLs: %w", err)
+	}
+
+	webhookURLs := make([]string, 0, urls.Len())
+
+	for index := range urls.Len() {
+		webhookURL, err := urls.At(index)
+		if err != nil {
+			return nil, fmt.Errorf("could not read a Discord webhook URL: %w", err)
+		}
+
+		webhookURLs = append(webhookURLs, webhookURL)
+	}
+
+	return webhookURLs, nil
 }
 
 // readDownloadCredentials reads the download credentials into recorded.

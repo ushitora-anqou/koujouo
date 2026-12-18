@@ -84,6 +84,13 @@ const (
 	testGameVersion     = "2.0.0"
 	testNextGameVersion = "2.1.0"
 	configINIKey        = "config.ini"
+
+	testDiscordWebhookURL    = "https://discord.example.com/webhook/test"
+	testDiscordWebhookURLTwo = "https://discord.example.com/webhook/second"
+	testDiscordWebhookKey    = "discordWebhookURL"
+	testDiscordWebhookKeyTwo = "discordWebhookURL2"
+	testDiscordSuspendedBody = `{"content":"Server suspended","username":"Factorio"}`
+	testDiscordContentType   = "application/json"
 )
 
 var _ = Describe("FactorioServer Controller", func() {
@@ -416,7 +423,8 @@ var _ = Describe("FactorioServer Controller", func() {
 			Expect(sent.gameVersion).To(Equal(testGameVersion))
 			Expect(sent.fileNames).To(ConsistOf("config.ini", "server-whitelist.json"))
 			Expect(sent.leaveTimeoutSeconds).To(Equal(int32(90)))
-			Expect(sent.discordWebhookURL).To(Equal("https://discord.example.com/webhook/test"))
+			Expect(sent.discordWebhookURL).To(Equal(testDiscordWebhookURL))
+			Expect(sent.discordWebhookURLs).To(Equal([]string{testDiscordWebhookURL}))
 			Expect(sent.backupEndpointURL).To(Equal("https://s3.us-west-00.backblazeb2.com"))
 			Expect(sent.backupBucket).To(Equal("test-bucket"))
 			Expect(sent.backupAccessKeyID).To(Equal("test-access-key-id"))
@@ -720,7 +728,7 @@ var _ = Describe("FactorioServer Controller", func() {
 
 			const rotated = "https://discord.example.com/webhook/rotated"
 
-			updateTestSecretData(ctx, serverName+"-secrets", "discordWebhookURL", rotated)
+			updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKey, rotated)
 
 			result, err := reconcileOnce(ctx, reconciler, serverName)
 			Expect(err).NotTo(HaveOccurred())
@@ -729,6 +737,55 @@ var _ = Describe("FactorioServer Controller", func() {
 			configurations := fakeAgent.configurations()
 			Expect(configurations).To(HaveLen(2))
 			Expect(configurations[1].discordWebhookURL).To(Equal(rotated))
+			Expect(configurations[1].discordWebhookURLs).To(Equal([]string{rotated}))
+		})
+
+		It("should reconfigure when a listed Discord webhook changes", func() {
+			const rotatedURL = "https://discord.example.com/webhook/second-rotated"
+
+			updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKeyTwo, testDiscordWebhookURLTwo)
+
+			updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+				spec.Notification = &koujouoanqounetv1.NotificationSpec{
+					DiscordWebhookURL: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+						Key:                  testDiscordWebhookKey,
+					},
+					DiscordWebhookURLs: []corev1.SecretKeySelector{{
+						LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+						Key:                  testDiscordWebhookKeyTwo,
+					}},
+				}
+			})
+
+			_, err := reconcileOnce(ctx, reconciler, serverName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fakeAgent.configurations()).To(HaveLen(1))
+
+			first := fakeAgent.configurations()[0]
+			Expect(first.discordWebhookURL).To(Equal(testDiscordWebhookURL))
+			Expect(first.discordWebhookURLs).To(Equal([]string{
+				testDiscordWebhookURL,
+				testDiscordWebhookURLTwo,
+			}))
+
+			delivered := fetchServer(ctx, serverName).Status.ObservedConfigHash
+			Expect(delivered).NotTo(BeEmpty())
+
+			updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKeyTwo, rotatedURL)
+
+			result, err := reconcileOnce(ctx, reconciler, serverName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(testPollInterval))
+
+			configurations := fakeAgent.configurations()
+			Expect(configurations).To(HaveLen(2))
+			Expect(configurations[1].discordWebhookURL).To(Equal(testDiscordWebhookURL))
+			Expect(configurations[1].discordWebhookURLs).To(Equal([]string{
+				testDiscordWebhookURL,
+				rotatedURL,
+			}))
+			Expect(fetchServer(ctx, serverName).Status.ObservedConfigHash).NotTo(Equal(delivered))
 		})
 	})
 
@@ -1350,6 +1407,29 @@ var _ = Describe("FactorioServer Controller", func() {
 			Expect(server.Status.Phase).To(Equal(koujouoanqounetv1.PhaseRunning))
 			Expect(server.Status.ObservedConfigHash).NotTo(BeEmpty())
 		})
+
+		It("should report a missing Discord webhook Secret and retry", func() {
+			updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+				spec.GameConfig = nil
+				spec.Notification = &koujouoanqounetv1.NotificationSpec{
+					DiscordWebhookURL: nil,
+					DiscordWebhookURLs: []corev1.SecretKeySelector{{
+						LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+						Key:                  testDiscordWebhookKey,
+					}},
+				}
+			})
+
+			result, err := reconcileOnce(ctx, reconciler, serverName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(testRetryInterval))
+
+			server := fetchServer(ctx, serverName)
+			Expect(server.Status.Phase).To(Equal(koujouoanqounetv1.PhaseFailed))
+			expectCondition(server, "Ready", metav1.ConditionFalse, "ReferencedResourceMissing")
+			expectCondition(server, "Progressing", metav1.ConditionFalse, "ReferencedResourceMissing")
+			Expect(fakeAgent.configurations()).To(BeEmpty())
+		})
 	})
 
 	Context("When the leave timeout is set", func() {
@@ -1546,11 +1626,11 @@ func createTestSecret(ctx context.Context, name string) {
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name},
 		StringData: map[string]string{
-			"discordWebhookURL": "https://discord.example.com/webhook/test",
-			"s3AccessKeyId":     "test-access-key-id",
-			"s3SecretAccessKey": "test-secret-access-key",
-			"factorioUsername":  "test-username",
-			"factorioToken":     "test-token",
+			testDiscordWebhookKey: testDiscordWebhookURL,
+			"s3AccessKeyId":       "test-access-key-id",
+			"s3SecretAccessKey":   "test-secret-access-key",
+			"factorioUsername":    "test-username",
+			"factorioToken":       "test-token",
 		},
 	}
 
@@ -1647,7 +1727,7 @@ func fullServerSpec(name string) koujouoanqounetv1.FactorioServerSpec {
 		Notification: &koujouoanqounetv1.NotificationSpec{
 			DiscordWebhookURL: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
-				Key:                  "discordWebhookURL",
+				Key:                  testDiscordWebhookKey,
 			},
 		},
 		Backup: &koujouoanqounetv1.BackupSpec{

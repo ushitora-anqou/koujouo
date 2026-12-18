@@ -51,6 +51,7 @@ type recordedWebhookPost struct {
 type recordingRoundTripper struct {
 	mutex  sync.Mutex
 	status int
+	byURL  map[string]int
 	posts  []recordedWebhookPost
 }
 
@@ -81,11 +82,23 @@ func (t *recordingRoundTripper) RoundTrip(request *http.Request) (*http.Response
 	t.mutex.Unlock()
 
 	return &http.Response{
-		StatusCode: t.status,
+		StatusCode: t.statusFor(request.URL.String()),
 		Body:       http.NoBody,
 		Header:     http.Header{},
 		Request:    request,
 	}, nil
+}
+
+// statusFor returns the configured status of the webhook URL.
+func (t *recordingRoundTripper) statusFor(webhookURL string) int {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	if status, ok := t.byURL[webhookURL]; ok {
+		return status
+	}
+
+	return t.status
 }
 
 // recorded returns the captured webhook posts.
@@ -154,9 +167,9 @@ var _ = Describe("FactorioServer suspension notifications", func() {
 		}, testStopDeadline, testProgressInterval).Should(HaveLen(1))
 
 		post := transport.recorded()[0]
-		Expect(post.url).To(Equal("https://discord.example.com/webhook/test"))
-		Expect(post.body).To(Equal(`{"content":"Server suspended","username":"Factorio"}`))
-		Expect(post.contentType).To(Equal("application/json"))
+		Expect(post.url).To(Equal(testDiscordWebhookURL))
+		Expect(post.body).To(Equal(testDiscordSuspendedBody))
+		Expect(post.contentType).To(Equal(testDiscordContentType))
 
 		stsKey := types.NamespacedName{Namespace: testNamespace, Name: serverName}
 		Expect(errors.IsNotFound(k8sClient.Get(ctx, stsKey, &appsv1.StatefulSet{}))).To(BeTrue())
@@ -170,6 +183,93 @@ var _ = Describe("FactorioServer suspension notifications", func() {
 		Consistently(func() []recordedWebhookPost {
 			return transport.recorded()
 		}, testNotificationWindow, testProgressInterval).Should(HaveLen(1))
+	})
+
+	It("should post Server suspended to every configured webhook", func() {
+		updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKeyTwo, testDiscordWebhookURLTwo)
+
+		updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+			spec.Notification = &koujouoanqounetv1.NotificationSpec{
+				DiscordWebhookURL: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+					Key:                  testDiscordWebhookKey,
+				},
+				DiscordWebhookURLs: []corev1.SecretKeySelector{{
+					LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+					Key:                  testDiscordWebhookKeyTwo,
+				}},
+			}
+		})
+
+		_, err := reconcileOnce(ctx, reconciler, serverName)
+		Expect(err).NotTo(HaveOccurred())
+
+		updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+			spec.Suspend = true
+		})
+
+		_, err = reconcileOnce(ctx, reconciler, serverName)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() []recordedWebhookPost {
+			return transport.recorded()
+		}, testStopDeadline, testProgressInterval).Should(HaveLen(2))
+
+		Expect(transport.recorded()).To(ConsistOf(
+			recordedWebhookPost{
+				url:         testDiscordWebhookURL,
+				body:        testDiscordSuspendedBody,
+				contentType: testDiscordContentType,
+			},
+			recordedWebhookPost{
+				url:         testDiscordWebhookURLTwo,
+				body:        testDiscordSuspendedBody,
+				contentType: testDiscordContentType,
+			},
+		))
+		Expect(fetchServer(ctx, serverName).Status.Phase).To(Equal(koujouoanqounetv1.PhaseSuspended))
+	})
+
+	It("should keep suspending when one webhook rejects the notification", func() {
+		transport.byURL = map[string]int{
+			testDiscordWebhookURL: http.StatusBadRequest,
+		}
+
+		updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKeyTwo, testDiscordWebhookURLTwo)
+
+		updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+			spec.Notification = &koujouoanqounetv1.NotificationSpec{
+				DiscordWebhookURL: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+					Key:                  testDiscordWebhookKey,
+				},
+				DiscordWebhookURLs: []corev1.SecretKeySelector{{
+					LocalObjectReference: corev1.LocalObjectReference{Name: serverName + "-secrets"},
+					Key:                  testDiscordWebhookKeyTwo,
+				}},
+			}
+		})
+
+		_, err := reconcileOnce(ctx, reconciler, serverName)
+		Expect(err).NotTo(HaveOccurred())
+
+		updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
+			spec.Suspend = true
+		})
+
+		_, err = reconcileOnce(ctx, reconciler, serverName)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() []recordedWebhookPost {
+			return transport.recorded()
+		}, testStopDeadline, testProgressInterval).Should(HaveLen(2))
+
+		Expect(transport.recorded()).To(ContainElement(recordedWebhookPost{
+			url:         testDiscordWebhookURLTwo,
+			body:        testDiscordSuspendedBody,
+			contentType: testDiscordContentType,
+		}))
+		Expect(fetchServer(ctx, serverName).Status.Phase).To(Equal(koujouoanqounetv1.PhaseSuspended))
 	})
 
 	It("should not post when the server has no notification configuration", func() {
@@ -197,7 +297,7 @@ var _ = Describe("FactorioServer suspension notifications", func() {
 		_, err := reconcileOnce(ctx, reconciler, serverName)
 		Expect(err).NotTo(HaveOccurred())
 
-		updateTestSecretData(ctx, serverName+"-secrets", "discordWebhookURL", "")
+		updateTestSecretData(ctx, serverName+"-secrets", testDiscordWebhookKey, "")
 
 		updateServerSpec(ctx, serverName, func(spec *koujouoanqounetv1.FactorioServerSpec) {
 			spec.Suspend = true

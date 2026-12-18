@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,8 +66,10 @@ const (
 	// configuration change.
 	longLeaveTimeoutSeconds = 120
 
-	// liveWebhookURL is the webhook of the live configuration change.
-	liveWebhookURL = "https://discord.example.com/api/webhooks/1/test"
+	// liveWebhookURL and liveWebhookURL2 are the webhooks of the live
+	// configuration change.
+	liveWebhookURL  = "https://discord.example.com/api/webhooks/1/test"
+	liveWebhookURL2 = "https://discord.example.com/api/webhooks/2/test"
 
 	// shutdownDeadline bounds the shutdown of the lock contention test,
 	// so a shutdown that ignores its deadline fails fast.
@@ -415,6 +418,11 @@ func fillConfigureParams(params rpcapi.Agent_configure_Params, config *Config) e
 		return err
 	}
 
+	err = fillConfigureDiscordWebhookURLs(out, config.DiscordWebhookURLs)
+	if err != nil {
+		return err
+	}
+
 	out.SetLeaveTimeoutSeconds(config.LeaveTimeoutSeconds)
 
 	err = fillConfigureBackup(out, config)
@@ -428,6 +436,28 @@ func fillConfigureParams(params rpcapi.Agent_configure_Params, config *Config) e
 	}
 
 	return out.SetDownloadToken(config.DownloadToken)
+}
+
+// fillConfigureDiscordWebhookURLs writes the list of Discord webhook
+// URLs into the Config struct.
+func fillConfigureDiscordWebhookURLs(out rpcapi.Config, urls []string) error {
+	if len(urls) == 0 {
+		return nil
+	}
+
+	list, err := out.NewDiscordWebhookURLs(int32(len(urls)))
+	if err != nil {
+		return err
+	}
+
+	for index, webhookURL := range urls {
+		err = list.Set(index, webhookURL)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // fillConfigureFiles writes the delivered files into the params.
@@ -636,11 +666,20 @@ func TestAgentConfigureAppliesLiveSettingsWithoutRestart(t *testing.T) {
 
 	live := roundTripConfig()
 	live.DiscordWebhookURL = liveWebhookURL
+	live.DiscordWebhookURLs = []string{liveWebhookURL, liveWebhookURL2}
 	live.LeaveTimeoutSeconds = longLeaveTimeoutSeconds
 	live.Backup = backupSettings(testBackupEndpointURL)
 	live.Backup.IntervalSeconds = 600
 
 	callConfigure(t, client, live)
+	assertLiveSettingsApplied(t, gameAgent, pid, live)
+	sink.assertNoLog(t, drainingLog)
+}
+
+// assertLiveSettingsApplied verifies the configuration applied by
+// TestAgentConfigureAppliesLiveSettingsWithoutRestart.
+func assertLiveSettingsApplied(t *testing.T, gameAgent *Agent, pid int, live *Config) {
+	t.Helper()
 
 	if got := gamePid(gameAgent); got != pid {
 		t.Errorf("game pid after the live change = %d, want %d: the game must keep running", got, pid)
@@ -652,6 +691,10 @@ func TestAgentConfigureAppliesLiveSettingsWithoutRestart(t *testing.T) {
 
 	if applied.DiscordWebhookURL != liveWebhookURL {
 		t.Errorf("applied webhook = %q, want %q", applied.DiscordWebhookURL, liveWebhookURL)
+	}
+
+	if !slices.Equal(applied.DiscordWebhookURLs, live.DiscordWebhookURLs) {
+		t.Errorf("applied webhooks = %v, want %v", applied.DiscordWebhookURLs, live.DiscordWebhookURLs)
 	}
 
 	if leaveTimeout != longLeaveTimeoutSeconds {
@@ -672,7 +715,9 @@ func TestAgentConfigureAppliesLiveSettingsWithoutRestart(t *testing.T) {
 		t.Errorf("persisted state = %q, want the new webhook", persisted)
 	}
 
-	sink.assertNoLog(t, drainingLog)
+	if !strings.Contains(persisted, liveWebhookURL2) {
+		t.Errorf("persisted state = %q, want the second webhook", persisted)
+	}
 }
 
 // TestAgentConfigureRestartsOnAFileChange verifies that a changed

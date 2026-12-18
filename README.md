@@ -340,7 +340,7 @@ A `FactorioServer` refers to three things that you create first:
 | --- | --- |
 | PersistentVolumeClaim | the save data (`.spec.savePersistentVolumeClaimName`) |
 | ConfigMap | `config.ini` and the server whitelist (`.spec.gameConfig`) |
-| Secret | the Discord webhook URL, the S3 credentials and, for experimental or old builds, the Factorio download credentials |
+| Secret | the Discord webhook URLs, the S3 credentials and, for experimental or old builds, the Factorio download credentials |
 
 The samples in [`examples/`](examples/) show all of them; see
 [`examples/README.md`](examples/README.md) for the order. Edit the placeholders
@@ -358,6 +358,13 @@ kubectl apply -n <namespace> -f examples/factorioserver.yaml
 starts a default server. The `write-data` path of the delivered `config.ini` is
 rewritten to the save directory either way (config key `saveDir`,
 `/var/lib/koujouo` by default), so the autosaves land on the save volume.
+
+`spec.notification.discordWebhookURL` and `spec.notification.discordWebhookURLs`
+select Secret keys that hold Discord webhook URLs. Both fields are optional and
+may be used together: every notification — a player joining or leaving, `Server
+suspended`, `Server resumed` — is posted to every selected URL. An empty URL is
+ignored and a duplicated URL receives the message once. A failing webhook is
+logged and does not stop the other webhooks, the game, or the reconcile.
 
 `spec.backup.intervalSeconds` sets how often the agent uploads the save file, in
 seconds (default 300, at least 60). Uploads also run once after every graceful
@@ -379,7 +386,7 @@ retried by the next upload of a changed save; it never fails the upload itself.
 
 Editing a referenced ConfigMap or Secret takes effect without touching the
 `FactorioServer`: every 30-second poll resolves the references, hashes the
-configuration (`config.ini`, the whitelist, the Discord webhook URL, the S3 and
+configuration (`config.ini`, the whitelist, the Discord webhook URLs, the S3 and
 download credentials, the leave timeout) into `status.observedConfigHash`, and
 sends a `configure` when the hash changed. A ConfigMap, Secret or key that does
 not exist yet is reported in the `ReferencedResourceMissing` condition and
@@ -420,11 +427,12 @@ Set `.spec.suspend: true`. The agent stops the game gracefully, then the
 controller deletes the StatefulSet. The PersistentVolumeClaim and the save
 stay. Set it back to `false` to start the server again on the same save.
 
-When a Discord webhook is configured, the controller posts `Server suspended`
-once the StatefulSet is deleted, and the agent posts `Server resumed` once
-the game runs again after the suspension. Both posts are best effort: a
-failed notification is only logged and never blocks the suspension or the
-resume.
+When Discord webhooks are configured, the controller posts `Server suspended` to
+every selected webhook once the StatefulSet is deleted, and the agent posts
+`Server resumed` to every selected webhook once the game runs again after the
+suspension. Both posts are best effort: a failed notification is only logged and
+never blocks the suspension or the resume, and one failing webhook does not stop
+the others.
 
 **Update the controller**
 

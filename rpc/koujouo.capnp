@@ -30,11 +30,16 @@ struct Config {
   # The full desired state of one FactorioServer, sent on every configure.
   gameVersion        @0 :Text;
   files              @1 :List(File);  # config.ini, whitelist.json, ...
-  discordWebhookURL  @2 :Text;        # empty disables notifications
+  # discordWebhookURL is the first URL, kept for agents that predate
+  # discordWebhookURLs; notifications are disabled when both are empty.
+  discordWebhookURL  @2 :Text;
   leaveTimeoutSeconds @3 :Int32;      # 0 = default (60)
   backup             @4 :BackupSettings;  # zero value disables backups; retentionCount 0 keeps every backup
   downloadUsername   @5 :Text;        # for experimental/old builds; empty for stable
   downloadToken      @6 :Text;
+  # Every Discord webhook URL the agent notifies. An older manager sets
+  # only discordWebhookURL; an older agent ignores this field.
+  discordWebhookURLs @7 :List(Text);
 }
 
 enum Phase {

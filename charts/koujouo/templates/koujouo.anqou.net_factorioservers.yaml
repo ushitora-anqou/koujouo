@@ -367,12 +367,14 @@ spec:
                 notification:
                   description: |-
                     notification configures Discord notifications for player
-                    join/leave events.
+                    join/leave events and suspension transitions.
                   properties:
                     discordWebhookURL:
                       description: |-
                         discordWebhookURL selects the Secret key holding the Discord
-                        webhook URL. Notifications are disabled when unset.
+                        webhook URL. Every notification is posted to every URL of
+                        discordWebhookURL and discordWebhookURLs. Notifications are
+                        disabled when both are unset.
                       properties:
                         key:
                           description: The key of the secret to select from.  Must be a valid secret key.
@@ -393,6 +395,33 @@ spec:
                         - key
                       type: object
                       x-kubernetes-map-type: atomic
+                    discordWebhookURLs:
+                      description: |-
+                        discordWebhookURLs select Secret keys holding additional Discord
+                        webhook URLs. Every notification is posted to every selected URL.
+                      items:
+                        description: SecretKeySelector selects a key of a Secret.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must be defined
+                            type: boolean
+                        required:
+                          - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      type: array
                   type: object
                 savePersistentVolumeClaimName:
                   description: |-

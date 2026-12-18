@@ -50,6 +50,7 @@ type Config struct {
 	GameVersion         string          `json:"gameVersion"`
 	Files               []ConfigFile    `json:"files,omitempty"`
 	DiscordWebhookURL   string          `json:"discordWebhookUrl,omitempty"`
+	DiscordWebhookURLs  []string        `json:"discordWebhookUrls,omitempty"`
 	LeaveTimeoutSeconds int32           `json:"leaveTimeoutSeconds"`
 	Backup              *BackupSettings `json:"backup,omitempty"`
 	DownloadUsername    string          `json:"downloadUsername,omitempty"`
@@ -95,6 +96,20 @@ type persistedState struct {
 // content, which makes a configure call a no-op.
 func configsEqual(left, right *Config) bool {
 	return reflect.DeepEqual(left, right)
+}
+
+// notificationURLs returns every Discord webhook URL of the configuration.
+// It combines the legacy single field with the list, so state files and
+// managers that predate discordWebhookURLs keep working. Empty URLs and
+// duplicates are left to notify.New.
+func (c *Config) notificationURLs() []string {
+	urls := make([]string, 0, len(c.DiscordWebhookURLs)+1)
+
+	if c.DiscordWebhookURL != "" {
+		urls = append(urls, c.DiscordWebhookURL)
+	}
+
+	return append(urls, c.DiscordWebhookURLs...)
 }
 
 // fileContent returns the content of the named delivered file.

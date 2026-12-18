@@ -514,24 +514,25 @@ func (r *FactorioServerReconciler) reconcileSuspended(
 }
 
 // notifyDiscord posts one best-effort Discord notification about a state
-// change of server. A server without a notification configuration, or
-// whose webhook URL cannot be resolved, sends nothing; a failed post is
-// logged and never fails the reconcile. The post runs in the background,
-// so a slow or unreachable webhook cannot hold the reconcile back.
+// change of server to every configured webhook. A server without a
+// notification configuration, or whose webhook URL cannot be resolved,
+// sends nothing; a failed post is logged and never fails the reconcile.
+// The post runs in the background, so a slow or unreachable webhook
+// cannot hold the reconcile back.
 func (r *FactorioServerReconciler) notifyDiscord(
 	ctx context.Context,
 	log logr.Logger,
 	server *koujouoanqounetv1.FactorioServer,
 	message string,
 ) {
-	webhookURL, err := r.resolveDiscordWebhookURL(ctx, server)
+	webhookURLs, err := r.resolveDiscordWebhookURLs(ctx, server)
 	if err != nil {
-		log.Error(err, "Could not resolve the Discord webhook URL for the notification")
+		log.Error(err, "Could not resolve the Discord webhook URLs for the notification")
 
 		return
 	}
 
-	notifier := notify.New(webhookURL, r.httpClient())
+	notifier := notify.New(webhookURLs, r.httpClient())
 	if notifier == nil {
 		return
 	}

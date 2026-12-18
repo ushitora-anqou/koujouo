@@ -77,7 +77,7 @@ type FactorioServerSpec struct {
 	GameConfig *GameConfigSpec `json:"gameConfig,omitempty"`
 
 	// notification configures Discord notifications for player
-	// join/leave events.
+	// join/leave events and suspension transitions.
 	// +optional
 	Notification *NotificationSpec `json:"notification,omitempty"`
 
@@ -122,9 +122,16 @@ type GameConfigSpec struct {
 // NotificationSpec configures Discord notifications.
 type NotificationSpec struct {
 	// discordWebhookURL selects the Secret key holding the Discord
-	// webhook URL. Notifications are disabled when unset.
+	// webhook URL. Every notification is posted to every URL of
+	// discordWebhookURL and discordWebhookURLs. Notifications are
+	// disabled when both are unset.
 	// +optional
 	DiscordWebhookURL *corev1.SecretKeySelector `json:"discordWebhookURL,omitempty"` //nolint:tagliatelle,lll // URL stays uppercase per K8s API conventions.
+
+	// discordWebhookURLs select Secret keys holding additional Discord
+	// webhook URLs. Every notification is posted to every selected URL.
+	// +optional
+	DiscordWebhookURLs []corev1.SecretKeySelector `json:"discordWebhookURLs,omitempty"` //nolint:tagliatelle,lll // URL stays uppercase per K8s API conventions.
 }
 
 // BackupSpec configures save uploads to an S3-compatible bucket.

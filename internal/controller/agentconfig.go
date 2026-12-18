@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +38,8 @@ import (
 var errKeyMissing = errors.New("key is missing")
 
 var errTooManyFiles = errors.New("too many files")
+
+var errTooManyWebhookURLs = errors.New("too many Discord webhook URLs")
 
 // errMissingReference marks a spec reference the controller cannot resolve
 // yet: the referenced ConfigMap or Secret does not exist, or the selected key
@@ -87,7 +90,7 @@ type backupSettings struct {
 type agentConfig struct {
 	gameVersion         string
 	files               []agentFile
-	discordWebhookURL   string
+	discordWebhookURLs  []string
 	leaveTimeoutSeconds int32
 	backup              *backupSettings
 	downloadUsername    string
@@ -102,7 +105,7 @@ type agentConfig struct {
 type hashableAgentConfig struct {
 	GameVersion         string          `json:"gameVersion"`
 	Files               []hashableFile  `json:"files"`
-	DiscordWebhookURL   string          `json:"discordWebhookUrl"`
+	DiscordWebhookURLs  []string        `json:"discordWebhookUrls"`
 	LeaveTimeoutSeconds int32           `json:"leaveTimeoutSeconds"`
 	Backup              *hashableBackup `json:"backup"`
 	DownloadUsername    string          `json:"downloadUsername"`
@@ -134,7 +137,7 @@ func (c *agentConfig) configHash() (string, error) {
 	payload := hashableAgentConfig{
 		GameVersion:         c.gameVersion,
 		Files:               make([]hashableFile, 0, len(c.files)),
-		DiscordWebhookURL:   c.discordWebhookURL,
+		DiscordWebhookURLs:  c.discordWebhookURLs,
 		LeaveTimeoutSeconds: c.leaveTimeoutSeconds,
 		Backup:              nil,
 		DownloadUsername:    c.downloadUsername,
@@ -289,9 +292,9 @@ func setAgentConfig(params rpcapi.Agent_configure_Params, config *agentConfig, t
 		return err
 	}
 
-	err = out.SetDiscordWebhookURL(config.discordWebhookURL)
+	err = setDiscordWebhooks(out, config.discordWebhookURLs)
 	if err != nil {
-		return fmt.Errorf("could not set the Discord webhook URL: %w", err)
+		return err
 	}
 
 	out.SetLeaveTimeoutSeconds(config.leaveTimeoutSeconds)
@@ -339,6 +342,49 @@ func writeAgentFiles(out rpcapi.Config, files []agentFile) error {
 		err = dst.SetContent([]byte(file.content))
 		if err != nil {
 			return fmt.Errorf("could not set the content of file %s: %w", file.name, err)
+		}
+	}
+
+	return nil
+}
+
+// setDiscordWebhooks writes the first webhook URL into the legacy field
+// and every URL into the list field of the Config struct.
+func setDiscordWebhooks(out rpcapi.Config, urls []string) error {
+	firstWebhookURL := ""
+	if len(urls) > 0 {
+		firstWebhookURL = urls[0]
+	}
+
+	err := out.SetDiscordWebhookURL(firstWebhookURL)
+	if err != nil {
+		return fmt.Errorf("could not set the Discord webhook URL: %w", err)
+	}
+
+	return writeDiscordWebhookURLs(out, urls)
+}
+
+// writeDiscordWebhookURLs writes the list of Discord webhook URLs into
+// the Config struct.
+func writeDiscordWebhookURLs(out rpcapi.Config, urls []string) error {
+	count := len(urls)
+	if count == 0 {
+		return nil
+	}
+
+	if count > math.MaxInt32 {
+		return fmt.Errorf("too many Discord webhook URLs: %d: %w", count, errTooManyWebhookURLs)
+	}
+
+	list, err := out.NewDiscordWebhookURLs(int32(count))
+	if err != nil {
+		return fmt.Errorf("could not allocate the Discord webhook URL list: %w", err)
+	}
+
+	for index, webhookURL := range urls {
+		err = list.Set(index, webhookURL)
+		if err != nil {
+			return fmt.Errorf("could not set Discord webhook URL %d: %w", index+1, err)
 		}
 	}
 
@@ -464,7 +510,7 @@ func (r *FactorioServerReconciler) buildAgentConfig(
 	config := &agentConfig{
 		gameVersion:         gameVersion,
 		files:               nil,
-		discordWebhookURL:   "",
+		discordWebhookURLs:  nil,
 		leaveTimeoutSeconds: defaultLeaveTimeoutSeconds,
 		backup:              nil,
 		downloadUsername:    "",
@@ -530,19 +576,50 @@ func (r *FactorioServerReconciler) appendGameConfigFiles(
 	return nil
 }
 
-// resolveDiscordWebhookURL returns the Discord webhook URL of server, or
-// an empty string when notifications are disabled. It reads the
-// referenced Secret through APIReader like every other spec reference.
-func (r *FactorioServerReconciler) resolveDiscordWebhookURL(
+// resolveDiscordWebhookURLs returns the Discord webhook URLs of server,
+// or nil when notifications are disabled. It reads the referenced
+// Secrets through APIReader like every other spec reference, keeping the
+// single URL first and then the list, without empty URLs or duplicates.
+func (r *FactorioServerReconciler) resolveDiscordWebhookURLs(
 	ctx context.Context,
 	server *koujouoanqounetv1.FactorioServer,
-) (string, error) {
+) ([]string, error) {
 	notification := server.Spec.Notification
-	if notification == nil || notification.DiscordWebhookURL == nil {
-		return "", nil
+	if notification == nil {
+		return nil, nil
 	}
 
-	return r.readSecretKey(ctx, server.Namespace, notification.DiscordWebhookURL)
+	var urls []string
+
+	if notification.DiscordWebhookURL != nil {
+		webhookURL, err := r.readSecretKey(ctx, server.Namespace, notification.DiscordWebhookURL)
+		if err != nil {
+			return nil, err
+		}
+
+		urls = appendWebhookURL(urls, webhookURL)
+	}
+
+	for index := range notification.DiscordWebhookURLs {
+		webhookURL, err := r.readSecretKey(ctx, server.Namespace, &notification.DiscordWebhookURLs[index])
+		if err != nil {
+			return nil, err
+		}
+
+		urls = appendWebhookURL(urls, webhookURL)
+	}
+
+	return urls, nil
+}
+
+// appendWebhookURL appends webhookURL to urls unless it is empty or
+// already present.
+func appendWebhookURL(urls []string, webhookURL string) []string {
+	if webhookURL == "" || slices.Contains(urls, webhookURL) {
+		return urls
+	}
+
+	return append(urls, webhookURL)
 }
 
 // appendNotification resolves spec.notification into the config.
@@ -551,12 +628,12 @@ func (r *FactorioServerReconciler) appendNotification(
 	server *koujouoanqounetv1.FactorioServer,
 	config *agentConfig,
 ) error {
-	webhookURL, err := r.resolveDiscordWebhookURL(ctx, server)
+	webhookURLs, err := r.resolveDiscordWebhookURLs(ctx, server)
 	if err != nil {
 		return err
 	}
 
-	config.discordWebhookURL = webhookURL
+	config.discordWebhookURLs = webhookURLs
 
 	return nil
 }

@@ -17,11 +17,19 @@ limitations under the License.
 package agent //nolint:testpackage // White-box tests exercise the agent internals.
 
 import (
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+)
+
+const (
+	legacyWebhookURL    = "https://discord.example.com/api/webhooks/legacy"
+	configWebhookURLOne = "https://discord.example.com/api/webhooks/1"
+	configWebhookURLTwo = "https://discord.example.com/api/webhooks/2"
 )
 
 // TestRewriteWriteData verifies the write-data rewrite of the delivered
@@ -158,8 +166,13 @@ func TestStateRoundTrip(t *testing.T) {
 
 	state := &persistedState{
 		Config: &Config{
-			GameVersion: testGameVersion,
-			Files:       []ConfigFile{{Name: configFileIniName, Content: "[path]\nwrite-data=/var/lib/koujouo\n"}},
+			GameVersion:       testGameVersion,
+			Files:             []ConfigFile{{Name: configFileIniName, Content: "[path]\nwrite-data=/var/lib/koujouo\n"}},
+			DiscordWebhookURL: "https://discord.example.com/api/webhooks/legacy/test",
+			DiscordWebhookURLs: []string{
+				"https://discord.example.com/api/webhooks/1/test",
+				"https://discord.example.com/api/webhooks/2/test",
+			},
 			Backup: &BackupSettings{
 				EndpointURL:     testBackupEndpointURL,
 				Bucket:          "example",
@@ -189,6 +202,84 @@ func TestStateRoundTrip(t *testing.T) {
 	if loaded.RconPort != state.RconPort || loaded.RconPassword != state.RconPassword {
 		t.Errorf("loadState() rcon = (%d, %q), want (%d, %q)",
 			loaded.RconPort, loaded.RconPassword, state.RconPort, state.RconPassword)
+	}
+}
+
+// TestLoadStateReadsLegacyDiscordWebhookURL verifies that a state file
+// written before discordWebhookURLs still restores its single webhook.
+func TestLoadStateReadsLegacyDiscordWebhookURL(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	encoded := `{"config":{"gameVersion":"` + testGameVersion + `","discordWebhookUrl":"` + legacyWebhookURL + `"}}`
+
+	err := os.WriteFile(filepath.Join(dir, stateFileName), []byte(encoded), privateFileMode)
+	if err != nil {
+		t.Fatalf("could not write the legacy state: %v", err)
+	}
+
+	state, err := loadState(dir)
+	if err != nil {
+		t.Fatalf("loadState() error = %v", err)
+	}
+
+	if state == nil || state.Config == nil {
+		t.Fatal("loadState() left the configuration empty")
+	}
+
+	if got := state.Config.notificationURLs(); !slices.Equal(got, []string{legacyWebhookURL}) {
+		t.Errorf("notificationURLs() = %v, want %v", got, []string{legacyWebhookURL})
+	}
+}
+
+// TestConfigNotificationURLs verifies that the notification destinations
+// combine the legacy single field and the list in order.
+func TestConfigNotificationURLs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config Config
+		want   []string
+	}{
+		{
+			name:   "neither field",
+			config: Config{GameVersion: testGameVersion},
+			want:   []string{},
+		},
+		{
+			name: "legacy single",
+			config: Config{
+				GameVersion:       testGameVersion,
+				DiscordWebhookURL: legacyWebhookURL,
+			},
+			want: []string{legacyWebhookURL},
+		},
+		{
+			name: "list only",
+			config: Config{
+				GameVersion:        testGameVersion,
+				DiscordWebhookURLs: []string{configWebhookURLOne, configWebhookURLTwo},
+			},
+			want: []string{configWebhookURLOne, configWebhookURLTwo},
+		},
+		{
+			name: "single and list",
+			config: Config{
+				GameVersion:        testGameVersion,
+				DiscordWebhookURL:  legacyWebhookURL,
+				DiscordWebhookURLs: []string{configWebhookURLOne},
+			},
+			want: []string{legacyWebhookURL, configWebhookURLOne},
+		},
+	}
+
+	for _, test := range tests {
+		got := test.config.notificationURLs()
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s: notificationURLs() = %v, want %v", test.name, got, test.want)
+		}
 	}
 }
 
@@ -226,6 +317,12 @@ func TestConfigsEqual(t *testing.T) {
 		Files:               []ConfigFile{{Name: configFileIniName, Content: "x"}},
 	}
 
+	otherWebhooks := &Config{
+		GameVersion:         testGameVersion,
+		LeaveTimeoutSeconds: 60,
+		DiscordWebhookURLs:  []string{configWebhookURLOne},
+	}
+
 	if !configsEqual(base, same) {
 		t.Error("configsEqual(base, same) = false, want true")
 	}
@@ -236,5 +333,9 @@ func TestConfigsEqual(t *testing.T) {
 
 	if configsEqual(base, otherFiles) {
 		t.Error("configsEqual(base, otherFiles) = true, want false")
+	}
+
+	if configsEqual(base, otherWebhooks) {
+		t.Error("configsEqual(base, otherWebhooks) = true, want false")
 	}
 }

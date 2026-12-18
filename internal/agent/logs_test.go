@@ -97,7 +97,7 @@ func TestCopyGameOutput(t *testing.T) {
 
 	server, requests := newCapturingWebhook(t, httpStatusNoContent)
 
-	notifier := notify.New(server.URL, testHTTPClient())
+	notifier := notify.New([]string{server.URL}, testHTTPClient())
 
 	copyGameOutput(t.Context(), logr.Discard(), stringReader(gameOutputFixture), streamStdout,
 		func() *notify.Notifier { return notifier })
@@ -109,6 +109,31 @@ func TestCopyGameOutput(t *testing.T) {
 	case extra := <-requests:
 		t.Errorf("unexpected extra notification %q", extra)
 	default:
+	}
+}
+
+// TestCopyGameOutputNotifiesEveryWebhook verifies that every configured
+// webhook receives the player events of the game output.
+func TestCopyGameOutputNotifiesEveryWebhook(t *testing.T) {
+	t.Parallel()
+
+	first, firstRequests := newCapturingWebhook(t, httpStatusNoContent)
+	second, secondRequests := newCapturingWebhook(t, httpStatusNoContent)
+
+	notifier := notify.New([]string{first.URL, second.URL}, testHTTPClient())
+
+	copyGameOutput(t.Context(), logr.Discard(), stringReader(gameOutputFixture), streamStdout,
+		func() *notify.Notifier { return notifier })
+
+	for _, requests := range []chan string{firstRequests, secondRequests} {
+		assertNotification(t, requests, discordMessage("anqou joined the game"))
+		assertNotification(t, requests, discordMessage("anqou left the game"))
+
+		select {
+		case extra := <-requests:
+			t.Errorf("unexpected extra notification %q", extra)
+		default:
+		}
 	}
 }
 
@@ -261,7 +286,7 @@ func TestCopyGameOutputDoesNotBlockOnASlowWebhook(t *testing.T) {
 
 	server, release := newStalledWebhook(t)
 
-	notifier := notify.New(server.URL, testHTTPClient())
+	notifier := notify.New([]string{server.URL}, testHTTPClient())
 
 	reader, writer := io.Pipe()
 

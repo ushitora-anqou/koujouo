@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -118,7 +119,7 @@ func TestNotifierSendPostsBody(t *testing.T) {
 	server, requests := newCapturingWebhookDetailed(t, httpStatusNoContent)
 	defer closeAndDrain(t, requests)
 
-	notify := New(server.URL, testHTTPClient())
+	notify := New([]string{server.URL}, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "anqou joined the game")
@@ -149,7 +150,7 @@ func TestNotifierSendRetries(t *testing.T) {
 		httpStatusInternalError, httpStatusInternalError, httpStatusNoContent)
 	defer closeAndDrain(t, requests)
 
-	notify := New(server.URL, testHTTPClient())
+	notify := New([]string{server.URL}, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "anqou left the game")
@@ -170,7 +171,7 @@ func TestNotifierSendGivesUp(t *testing.T) {
 	server, requests := newCapturingWebhook(t, httpStatusNotFound)
 	defer closeAndDrain(t, requests)
 
-	notify := New(server.URL, testHTTPClient())
+	notify := New([]string{server.URL}, testHTTPClient())
 	notify.backoff = testBackoff
 
 	err := notify.Send(t.Context(), "hello")
@@ -196,6 +197,150 @@ func TestNilNotifierSend(t *testing.T) {
 	err := notify.Send(t.Context(), "hello")
 	if err != nil {
 		t.Fatalf("Send() error = %v", err)
+	}
+}
+
+// TestNotifierSendPostsToEveryWebhook verifies that one notification is
+// posted to every configured webhook.
+func TestNotifierSendPostsToEveryWebhook(t *testing.T) {
+	t.Parallel()
+
+	first, firstRequests := newCapturingWebhookDetailed(t, httpStatusNoContent)
+	defer closeAndDrain(t, firstRequests)
+
+	second, secondRequests := newCapturingWebhookDetailed(t, httpStatusNoContent)
+	defer closeAndDrain(t, secondRequests)
+
+	notify := New([]string{first.URL, second.URL}, testHTTPClient())
+	notify.backoff = testBackoff
+
+	err := notify.Send(t.Context(), "anqou joined the game")
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	for _, requests := range []chan webhookRequest{firstRequests, secondRequests} {
+		select {
+		case request := <-requests:
+			wantBody := `{"content":"anqou joined the game","username":"Factorio"}`
+			if request.body != wantBody {
+				t.Errorf("request body = %q, want %q", request.body, wantBody)
+			}
+
+			if request.contentType != "application/json" {
+				t.Errorf("request content type = %q, want %q", request.contentType, "application/json")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a webhook received no request")
+		}
+	}
+}
+
+// TestNotifierSendKeepsGoingWhenAWebhookFails verifies that a failing
+// webhook does not stop the other webhooks from receiving the message.
+func TestNotifierSendKeepsGoingWhenAWebhookFails(t *testing.T) {
+	t.Parallel()
+
+	failing, failingRequests := newCapturingWebhook(t, httpStatusNotFound)
+	defer closeAndDrain(t, failingRequests)
+
+	healthy, healthyRequests := newCapturingWebhook(t, httpStatusNoContent)
+	defer closeAndDrain(t, healthyRequests)
+
+	notify := New([]string{failing.URL, healthy.URL}, testHTTPClient())
+	notify.backoff = testBackoff
+
+	err := notify.Send(t.Context(), "anqou left the game")
+	if err == nil {
+		t.Fatal("Send() error = nil, want an error from the failing webhook")
+	}
+
+	wantBody := `{"content":"anqou left the game","username":"Factorio"}`
+	assertNotification(t, failingRequests, wantBody)
+	assertNotification(t, healthyRequests, wantBody)
+
+	select {
+	case extra := <-failingRequests:
+		t.Errorf("unexpected retried request %q", extra)
+	default:
+	}
+}
+
+// TestNewSkipsEmptyAndDuplicateWebhooks verifies that New returns nil
+// without a URL and that a duplicated URL receives one post only.
+func TestNewSkipsEmptyAndDuplicateWebhooks(t *testing.T) {
+	t.Parallel()
+
+	if New(nil, testHTTPClient()) != nil {
+		t.Error("New(nil) != nil, want nil")
+	}
+
+	if New([]string{"", ""}, testHTTPClient()) != nil {
+		t.Error("New(empty URLs) != nil, want nil")
+	}
+
+	server, requests := newCapturingWebhook(t, httpStatusNoContent)
+	defer closeAndDrain(t, requests)
+
+	notify := New([]string{"", server.URL, server.URL}, testHTTPClient())
+	notify.backoff = testBackoff
+
+	err := notify.Send(t.Context(), "hello")
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+
+	assertNotification(t, requests, `{"content":"hello","username":"Factorio"}`)
+
+	select {
+	case extra := <-requests:
+		t.Errorf("unexpected duplicate request %q", extra)
+	default:
+	}
+}
+
+// TestNotifierSendDoesNotWaitForASlowWebhook verifies that a webhook
+// that blocks does not delay the delivery to the other webhooks.
+func TestNotifierSendDoesNotWaitForASlowWebhook(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+
+	var releaseOnce sync.Once
+
+	slow := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		<-release
+		writer.WriteHeader(httpStatusNoContent)
+	}))
+	t.Cleanup(slow.Close)
+
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+	})
+
+	fast, fastRequests := newCapturingWebhook(t, httpStatusNoContent)
+	defer closeAndDrain(t, fastRequests)
+
+	notify := New([]string{slow.URL, fast.URL}, testHTTPClient())
+	notify.backoff = testBackoff
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- notify.Send(t.Context(), "hello")
+	}()
+
+	assertNotification(t, fastRequests, `{"content":"hello","username":"Factorio"}`)
+
+	releaseOnce.Do(func() { close(release) })
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Send() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send() did not return after the slow webhook was released")
 	}
 }
 

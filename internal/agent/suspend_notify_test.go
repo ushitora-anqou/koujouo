@@ -125,6 +125,46 @@ func TestAgentStopRPCMarksSuspendedAndResumesWithOneNotification(t *testing.T) {
 	assertPersistedSuspended(t, saveDir, false)
 }
 
+// TestAgentResumeNotifiesEveryWebhook verifies that the resume notification
+// is posted to every configured Discord webhook.
+func TestAgentResumeNotifiesEveryWebhook(t *testing.T) {
+	t.Parallel()
+
+	first, firstRequests := newCapturingWebhook(t, httpStatusNoContent)
+	second, secondRequests := newCapturingWebhook(t, httpStatusNoContent)
+
+	saveDir := t.TempDir()
+	cacheDir := t.TempDir()
+
+	plantFakeFactorio(t, cacheDir, testGameVersion)
+
+	config := roundTripConfig()
+	config.DiscordWebhookURLs = []string{first.URL, second.URL}
+
+	err := saveState(saveDir, &persistedState{Config: config, Suspended: true})
+	if err != nil {
+		t.Fatalf("could not write the suspended state: %v", err)
+	}
+
+	options := roundTripOptions(saveDir, cacheDir, nil)
+	options.HTTPClient = testHTTPClient()
+
+	gameAgent, err := New(logr.Discard(), options)
+	if err != nil {
+		t.Fatalf("could not create the agent: %v", err)
+	}
+
+	t.Cleanup(func() { killGame(gameAgent) })
+
+	gameAgent.Resume(t.Context())
+	waitForPhase(t, gameAgent, rpcapi.Phase_running)
+
+	waitForServerResumed(t, firstRequests)
+	waitForServerResumed(t, secondRequests)
+
+	assertPersistedSuspended(t, saveDir, false)
+}
+
 // TestAgentResumeWithoutSuspensionDoesNotNotify verifies that a pod
 // restart from a cached state without the suspended marker (for example
 // after a crash) starts the game without posting "Server resumed".

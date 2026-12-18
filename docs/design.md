@@ -167,7 +167,7 @@ _, err = client.PutObject(ctx, &s3.PutObjectInput{
 
 ### 1.5 Discord webhook — 標準 `net/http`（ライブラリ追加なし）
 
-Discord の Execute Webhook API は `POST {webhook URL}` に `{"content": "...", "username": "Factorio"}` という JSON を `Content-Type: application/json` で送るだけ（公式ドキュメント確認済み）。discordgo 等のボット用ライブラリは過剰。429/5xx 時のリトライ（3 回、指数バックオフ）のみ自前実装する。実装は `internal/notify` に置き、agent（[JOIN]/[LEAVE] と `Server resumed`）と controller（`Server suspended`）が共有する。投稿は非同期のベストエフォートで、失敗しても suspend やゲーム起動は妨げない。
+Discord の Execute Webhook API は `POST {webhook URL}` に `{"content": "...", "username": "Factorio"}` という JSON を `Content-Type: application/json` で送るだけ（公式ドキュメント確認済み）。discordgo 等のボット用ライブラリは過剰。429/5xx 時のリトライ（3 回、指数バックオフ）のみ自前実装する。実装は `internal/notify` に置き、agent（[JOIN]/[LEAVE] と `Server resumed`）と controller（`Server suspended`）が共有する。複数の URL を設定でき（`spec.notification.discordWebhookURL` と `discordWebhookURLs`）、`Notifier` は空と重複を除いた URL 一覧を持ち、`Send` は URL ごとに独立した goroutine で並行投稿して失敗を `errors.Join` でまとめる。1 つの URL の失敗・遅延は他の URL とリトライに波及せず、同じ URL には 1 回だけ投稿する。投稿は非同期のベストエフォートで、失敗しても suspend やゲーム起動は妨げない。
 
 ### 1.6 依存追加まとめ
 
@@ -356,7 +356,7 @@ Kubernetes API conventions（`sig-architecture/api-conventions.md`）と CloudNa
 | `saveDataPVCName` | `savePersistentVolumeClaimName`（required） | conventions「略語を使わない」。PVC は K8s API 上 `persistentVolumeClaim` であり、volume の `claimName` に対応する |
 | `ephemeralVolumeStorageClassName` | なし（ゲームバイナリも既存の save PVC に保存） | 当初は `ephemeralVolume *corev1.EphemeralVolumeSource` を採用したが、Pod 再作成でダウンロード済みのゲームが消えて再ダウンロードになるため廃止し、`/var/lib/koujouo/cache` に置く |
 | `agent.resources` | `agent.resources corev1.ResourceRequirements`（optional、値型） | CNPG の `Resources corev1.ResourceRequirements` と同一形式 |
-| `notification.discordWebhook` | `notification.discordWebhookURL *corev1.SecretKeySelector` | CNPG は URL 系フィールドを `endpointURL` と命名。`corev1.SecretKeySelector`（name + key）が secret 参照の標準形（Velero の `credential`、external-secrets の `xxxSecretRef` と同型。本 CRD では CNPG 流に接尾辞なしで「値の名前 = フィールド名」にする） |
+| `notification.discordWebhook` | `notification.discordWebhookURL *corev1.SecretKeySelector` | CNPG は URL 系フィールドを `endpointURL` と命名。`corev1.SecretKeySelector`（name + key）が secret 参照の標準形（Velero の `credential`、external-secrets の `xxxSecretRef` と同型。本 CRD では CNPG 流に接尾辞なしで「値の名前 = フィールド名」にする）。複数 URL 対応で `notification.discordWebhookURLs []corev1.SecretKeySelector` を追加し、`discordWebhookURL` は互換のため残す（両方指定時は単一→リストの順にすべての URL へ通知する） |
 | `backup.endpoint` | `backup.endpointURL`（required） | CNPG `BarmanObjectStoreConfiguration.EndpointURL` と同一命名 |
 | `backup.bucket` | `backup.bucket`（required） | Velero `objectStorage.bucket` と同一 |
 | `backup.s3Credentials`（2 selector） | `backup.credentials` 構造体 `{accessKeyId, secretAccessKey *corev1.SecretKeySelector}`（両方 required） | CNPG `S3Credentials`（`accessKeyId` / `secretAccessKey`、両方の設定を必須化する CEL/XValidation）と同一。B2 のリージョンは endpoint URL に含まれるため `region` フィールドは省く（SigV4 のリージョンは endpoint URL から解析される。不可欠なら将来追加） |
@@ -459,9 +459,16 @@ type GameConfigSpec struct {
 // NotificationSpec configures Discord notifications.
 type NotificationSpec struct {
 	// discordWebhookURL selects the Secret key holding the Discord
-	// webhook URL. Notifications are disabled when unset.
+	// webhook URL. Every notification is posted to every URL of
+	// discordWebhookURL and discordWebhookURLs. Notifications are
+	// disabled when both are unset.
 	// +optional
 	DiscordWebhookURL *corev1.SecretKeySelector `json:"discordWebhookURL,omitempty"`
+
+	// discordWebhookURLs select Secret keys holding additional Discord
+	// webhook URLs. Every notification is posted to every selected URL.
+	// +optional
+	DiscordWebhookURLs []corev1.SecretKeySelector `json:"discordWebhookURLs,omitempty"`
 }
 
 // BackupSpec configures save uploads to an S3-compatible bucket.
@@ -667,11 +674,16 @@ struct Config {
   # The full desired state of one FactorioServer, sent on every configure.
   gameVersion        @0 :Text;
   files              @1 :List(File);  # config.ini, whitelist.json, ...
-  discordWebhookURL  @2 :Text;        # empty disables notifications
+  # discordWebhookURL is the first URL, kept for agents that predate
+  # discordWebhookURLs; notifications are disabled when both are empty.
+  discordWebhookURL  @2 :Text;
   leaveTimeoutSeconds @3 :Int32;      # 0 = default (60)
   backup             @4 :BackupSettings;  # zero value disables backups
   downloadUsername   @5 :Text;        # for experimental/old builds; empty for stable
   downloadToken      @6 :Text;
+  # Every Discord webhook URL the agent notifies. An older manager sets
+  # only discordWebhookURL; an older agent ignores this field.
+  discordWebhookURLs @7 :List(Text);
 }
 
 enum Phase {
@@ -791,7 +803,7 @@ internal/agent/
   rcon.go                  新規  gorcon の薄ラッパ（PlayersOnline/Chat）
 
 internal/notify/
-  notify.go                新規  Discord webhook POST（リトライ付き）。agent と controller が共有
+  notify.go                新規  Discord webhook POST（複数 URL へ並行送信、リトライ付き）。agent と controller が共有
 
 charts/koujouo/
   Chart.yaml               新規  apiVersion v2 / type application / version・appVersion はリリースに合わせる
@@ -830,7 +842,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 1. `ensureAgentObjects(server)` — `ensureStatefulSet` と `ensureNetworkPolicy`。suspend なら agent.stop → STS 削除 → Suspended condition。PVC と NetworkPolicy は触らない（NetworkPolicy は FactorioServer を owner とするので GC が消す）。
 2. pod (agent) の IP を取得し `dial`。失敗時は `RequeueAfter`（短间隔）。
-3. `Agent.status()` を取得。`gameVersion != spec.gameVersion` なら `Agent.configure(fullConfig)` を呼び、返ってくるのを待つ（agent が drain → download → restart を実施）。それ以外は差分（files 等）があれば `configure`。差分の判定は generation・game version に加えて、解決後の設定全体のハッシュ（`agentConfig.configHash`。game version、files の名前と内容、Discord webhook、leaveTimeout、backup の endpoint/bucket/key/retentionCount/intervalSeconds、ダウンロード資格情報）と `status.observedConfigHash` の比較で行う。参照先の ConfigMap / Secret の編集は generation を変えないため、このハッシュが無いと spec を触るまで反映されない。
+3. `Agent.status()` を取得。`gameVersion != spec.gameVersion` なら `Agent.configure(fullConfig)` を呼び、返ってくるのを待つ（agent が drain → download → restart を実施）。それ以外は差分（files 等）があれば `configure`。差分の判定は generation・game version に加えて、解決後の設定全体のハッシュ（`agentConfig.configHash`。game version、files の名前と内容、Discord webhook URLs、leaveTimeout、backup の endpoint/bucket/key/retentionCount/intervalSeconds、ダウンロード資格情報）と `status.observedConfigHash` の比較で行う。参照先の ConfigMap / Secret の編集は generation を変えないため、このハッシュが無いと spec を触るまで反映されない。
 4. `syncStatus` で phase / conditions / currentGameVersion / onlinePlayers / observedGeneration を更新し、`configure` が成功したときだけ `observedConfigHash` を確定する（進捗ポーリングのパッチでは更新しない。失敗時は次の reconcile が再試行する）。
 5. 定期 requeue（例: 30 秒）で onlinePlayers を更新。
 
@@ -854,7 +866,7 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 
 **ゲーム出力の読み取り**: `copyGameOutput` は行単位で agent ログに写し、`[JOIN]` / `[LEAVE]` を Discord へ流す。読み取りがゲームの書き込みを止めないことが最優先なので、(a) `bufio.Scanner` のバッファを 64 KiB から開始し 1 MiB の行まで受け付け、(b) scanner が諦めた残りを `io.Copy(io.Discard, reader)` で読み捨て、(c) 通知は容量 64 のキューと送信ゴルーチンに分離し、キューが溢れたら通知を捨てる（webhook が詰まってもゲームを止めない）。
 
-**suspend / suspend 解除の Discord 通知**: controller は `reconcileSuspended` で StatefulSet の削除に成功した後、通知設定があれば `Server suspended` を非同期で 1 回投稿する（StatefulSet が無い「すでに suspend 済み」の経路では投稿しない）。agent は `stop` RPC の成功時に `agent-state.json` の `suspended` マーカーを保存し、その後のゲーム起動成功時に `Server resumed` を 1 回投稿してマーカーを消す（キャッシュからの resume、`configure` での起動、in-place アップグレードでの adopt のいずれも対象）。どちらも失敗はログのみで、suspend や起動の成否には影響させない。webhook 未設定・Secret の解決失敗・webhook の拒否（4xx）でも suspend / 起動はそのまま成功する。
+**suspend / suspend 解除の Discord 通知**: controller は `reconcileSuspended` で StatefulSet の削除に成功した後、通知設定があれば `Server suspended` を設定された全 webhook に非同期で 1 回ずつ投稿する（StatefulSet が無い「すでに suspend 済み」の経路では投稿しない）。agent は `stop` RPC の成功時に `agent-state.json` の `suspended` マーカーを保存し、その後のゲーム起動成功時に `Server resumed` を設定された全 webhook に 1 回ずつ投稿してマーカーを消す（キャッシュからの resume、`configure` での起動、in-place アップグレードでの adopt のいずれも対象）。どちらも URL ごとに失敗はログのみで、suspend や起動の成否には影響させない。1 つの webhook の拒否（4xx）でも他の webhook への投稿と suspend / 起動は継続する。webhook 未設定・Secret の解決失敗でも suspend / 起動はそのまま成功する。
 
 **save volume の権限**: pod に `fsGroup: 65532` を付ける。root 所有の volume を払い出す CSI でも、nonroot の agent が書き込れるようにするため。
 
@@ -873,8 +885,8 @@ controller の `agentclient.go` は interface 化（`type AgentDialer interface 
 | ログパース | `internal/agent/logs.go` | `[JOIN] anqou joined the game` / `[LEAVE] ... left the game` の正規表現（実ログの形式に対するテーブルテスト）。加えて出力読み取りが止まらないこと: 64 KiB を超える長い行（`TestCopyGameOutputHandlesLongLines`）、応答しない webhook（`TestCopyGameOutputDoesNotBlockOnASlowWebhook`）、1 MiB 超の行のあとの読み捨て（`TestCopyGameOutputDiscardsTheRestOfAnOverlongStream`） |
 | graceful stop 状態機械 | `internal/agent/stop.go` | プレイヤー 0 人なら即 SIGINT、1 人以上なら rcon 呼び出し→退出検知/タイムアウト。rcon とプロセスは偽物（interface）。`leaveTimeoutSeconds: 0` は待たない |
 | tar.xz 展開 | `internal/agent/download.go` | 小さな .tar.xz を fixture に展開検証、パストラバーサ (`../`) 拒否 |
-| Discord 投稿 | `internal/notify/notify.go` | httptest サーバで body/ヘッダ/リトライを検証 |
-| suspend / 解除の Discord 通知 | `internal/agent/suspend_notify_test.go` | `stop` RPC が `suspended` マーカーを保存し、次の起動で `Server resumed` を 1 回だけ投稿してマーカーを消す。マーカーなしの再起動や webhook 未設定では投稿しない。失敗した起動はマーカーを維持し、webhook 4xx でもゲームは起動する |
+| Discord 投稿 | `internal/notify/notify.go` | httptest サーバで body/ヘッダ/リトライに加え、複数 URL への同報、1 つの失敗の分離、空・重複 URL の除去、遅い webhook が他の送信を待たせないことを検証 |
+| suspend / 解除の Discord 通知 | `internal/agent/suspend_notify_test.go` | `stop` RPC が `suspended` マーカーを保存し、次の起動で `Server resumed` を 1 回だけ投稿してマーカーを消す。複数 webhook（`discordWebhookURLs`）の各 URL にも投稿する。マーカーなしの再起動や webhook 未設定では投稿しない。失敗した起動はマーカーを維持し、webhook 4xx でもゲームは起動する |
 | S3 アップロード | `internal/agent/backup.go` | S3 mock エンドポイントは自作せず httptest で SigV4 リクエストを受けて key/body を検証（外部ミニオ不要）。インメモリの S3 fake（PutObject / ListObjectsV2 のページング / DeleteObjects）で `retentionCount` を超えた古いキーだけが消えること、未指定なら何も消さないこと、キー形式に合わないオブジェクトを消さないこと、DeleteObjects が拒否されてもアップロードが成立して次のアップロードで削除を再試行すること。未変更セーブ（ファイル名・mtime・size）のスキップと `backup-state.json` による再起動後の維持、宛先変更時の再アップロード、間隔既定値（300 秒）と設定値・テスト上書きの解決。失敗経路（5xx を返す endpoint、セーブ無しの saves ディレクトリ）で `backupOnce` が戻り、`backupLoop` が ctx で止まること |
 | capnp プロトコル | `rpc/` + `internal/agent` | `net.Pipe` 上で本物の rpc.Serve/NewConn を使い、configure/status/stop/upgrade（小バイナリ）の往復を検証。RPC トークン: `Options.Token` を設定した agent で status はトークン無しで成功し、configure / stop / upgrade は誤ったトークンを拒否し、正しいトークンは通り、`Options.TokenFile` の場合は毎回読み直して書き換え後の値を次の呼び出しが見ること（`TestAgentRejectsAWrongToken`、`TestAgentReadsTheTokenFile`）。`Shutdown` が期限で戻ること（`TestShutdownReturnsWhenTheConfigureHoldsTheLock`）、resume の一時失敗の再試行（`TestResumeRetriesATransientFailure`）。ゲームの異常終了が `Fatal()` に届くこと（`TestAgentReportsACrashedGame`）と、要求された stop が fatal 経路に入らないこと（`TestAgentKeepsAGracefulStopOutOfTheFatalChannel`） |
 | 既定 config.ini | `internal/agent/config.go` | 配信ファイルが空のときに `<saveDir>/config.ini` の `write-data` が saveDir を指すこと、配信された config.ini を上書きしないこと |
@@ -893,13 +905,13 @@ controller のロジックを実際の API server で検証。agent は動かな
 - pod template の変更（`savePersistentVolumeClaimName`、`spec.agent.resources`）で Pod が削除され、新しい template の StatefulSet が残る。image だけの変更では Pod が削除されない。controller が所有しない annotation は保たれる
 - NetworkPolicy: UDP 34197 が任意の送信元、TCP 9550 が manager namespace（`kubernetes.io/metadata.name`）のみ、egress は無制限、suspend しても残る。`ManagerNamespace` が空だと作られない
 - suspend=true → fake agent.stop が呼ばれ、StatefulSet が削除され、PVC が残る。dial が失敗する場合は StatefulSet を消さず reconcile がエラーを返す。Pod が Ready でない場合は stop を呼ばずに削除する
-- suspend 通知（"FactorioServer suspension notifications"）: StatefulSet 削除後に `Server suspended` を 1 回だけ投稿し、再 reconcile では再送しない。通知未設定・webhook URL 空・Secret 欠落・webhook 4xx でも suspend は成功する。active な reconcile では投稿しない
+- suspend 通知（"FactorioServer suspension notifications"）: StatefulSet 削除後に `Server suspended` を 1 回だけ投稿し、再 reconcile では再送しない。複数 webhook には全 URL に投稿し、1 つが拒否（4xx）しても他方への投稿と suspend は成功する。通知未設定・webhook URL 空・Secret 欠落・webhook 4xx でも suspend は成功する。active な reconcile では投稿しない
 - `callAgentStop` は `context.WithoutCancel` で呼ぶため reconcile の期限では戻らない（`agentstop_internal_test.go`）。期限で戻すと、ゲームが動いたまま StatefulSet を消すことになる
 - gameVersion 変更 → configure が新しい gameVersion で呼ばれる
 - `spec.gameVersion` 未指定 → stub の最新 stable で configure され、最新が変わると自動で reconfigure、取得失敗時は `GameVersionUnavailable` condition と `RetryInterval` requeue で稼働中のバージョンを維持し、回復後に configure される。明示指定では resolver を呼ばない（`gameversion_test.go`）
 - status の反映（phase、conditions、observedGeneration）。suspend のあとに resume して agent がまだ起きていない場合、`Suspended` 条件が残らず `Pending` になる（`status_internal_test.go` と controller の "should report Pending while the resumed agent Pod is missing"）
 - ゲーム異常終了で pod が再起動している間は dial が失敗するので `Pending`（`AgentUnavailable`）になり、再起動した agent がキャッシュから復帰して Running を報告すると `configure` 無しで Running に戻る（"should continue with the agent that resumed the cached configuration"）
-- ConfigMap/Secret 参照の解決とエラー（NotFound→condition）。参照先の config.ini や webhook URL を変更すると、spec を触らなくても次の reconcile が configure を送り、`status.observedConfigHash` が変わる（"When a referenced ConfigMap or Secret changes"）。参照先が無い場合はエラーではなく `RequeueAfter`（`testRetryInterval`）を返し、作成後の reconcile で configure が届く（"When a spec reference cannot be resolved"）
+- ConfigMap/Secret 参照の解決とエラー（NotFound→condition）。参照先の config.ini や webhook URL（`discordWebhookURLs` の各要素を含む）を変更すると、spec を触らなくても次の reconcile が configure を送り、`status.observedConfigHash` が変わる（"When a referenced ConfigMap or Secret changes"）。参照先が無い場合はエラーではなく `RequeueAfter`（`testRetryInterval`）を返し、作成後の reconcile で configure が届く（"When a spec reference cannot be resolved"）
 - 未変更のサーバーは configure を再送しない（"should not reconfigure an unchanged server"）。キャッシュから resume した agent も、設定のハッシュが一致すれば configure されない（"should continue with the agent that resumed the cached configuration"）
 - RPC トークンの Secret（"When reconciling the agent token Secret" と "When the agent is reachable"）: 作成される Secret のキー `token` が 32 バイトの hex で空でないこと、owner reference が付くこと、2 回目の reconcile が同じトークンと同じ resourceVersion を返すこと（ローテーションしない）、Secret を削除すると次の reconcile が新しいトークンで作り直すこと、pod template に `agent-token` volume と `/var/run/koujouo` の read-only mount があること、それらを持たない古い StatefulSet が修復されること
 - RPC トークンの送信: fake agent が configure / stop / upgrade の受け取ったトークンを記録し、reconcile が送った値が `ensureAgentToken` の作った Secret の `token` と一致すること（"should configure the agent and report its status"、suspend の stop、"should stream the agent binary and continue with the upgraded agent"）

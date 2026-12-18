@@ -24,6 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"sync"
 	"time"
 )
 
@@ -36,25 +38,36 @@ const (
 	notifyRequestTimeout = 10 * time.Second
 )
 
-// Notifier posts messages to a Discord webhook. A nil Notifier or an
-// empty webhook URL disables notifications.
+// Notifier posts messages to Discord webhooks. A nil Notifier or an
+// empty URL list disables notifications.
 type Notifier struct {
-	client     *http.Client
-	webhookURL string
-	backoff    time.Duration
+	client      *http.Client
+	webhookURLs []string
+	backoff     time.Duration
 }
 
-// New returns a Notifier for the webhook URL, or nil when the URL is
-// empty.
-func New(webhookURL string, client *http.Client) *Notifier {
-	if webhookURL == "" {
+// New returns a Notifier for the webhook URLs, or nil when no URL is
+// set. Empty URLs and duplicates are ignored, keeping the order of the
+// first occurrence.
+func New(webhookURLs []string, client *http.Client) *Notifier {
+	unique := make([]string, 0, len(webhookURLs))
+
+	for _, webhookURL := range webhookURLs {
+		if webhookURL == "" || slices.Contains(unique, webhookURL) {
+			continue
+		}
+
+		unique = append(unique, webhookURL)
+	}
+
+	if len(unique) == 0 {
 		return nil
 	}
 
 	return &Notifier{
-		client:     client,
-		webhookURL: webhookURL,
-		backoff:    notifyBackoffBase,
+		client:      client,
+		webhookURLs: unique,
+		backoff:     notifyBackoffBase,
 	}
 }
 
@@ -64,7 +77,9 @@ type webhookBody struct {
 	Username string `json:"username"`
 }
 
-// Send posts content to the webhook, retrying on 429 and 5xx.
+// Send posts content to every webhook concurrently, retrying each on 429
+// and 5xx. A failure of one webhook does not stop the others; the
+// failures are returned together.
 func (n *Notifier) Send(ctx context.Context, content string) error {
 	if n == nil {
 		return nil
@@ -75,6 +90,31 @@ func (n *Notifier) Send(ctx context.Context, content string) error {
 		return fmt.Errorf("could not encode the notification body: %w", err)
 	}
 
+	if len(n.webhookURLs) == 1 {
+		return n.sendTo(ctx, n.webhookURLs[0], encoded)
+	}
+
+	errs := make([]error, len(n.webhookURLs))
+
+	var sender sync.WaitGroup
+
+	for index, webhookURL := range n.webhookURLs {
+		sender.Go(func() {
+			err := n.sendTo(ctx, webhookURL, encoded)
+			if err != nil {
+				errs[index] = fmt.Errorf("webhook %d: %w", index+1, err)
+			}
+		})
+	}
+
+	sender.Wait()
+
+	return errors.Join(errs...)
+}
+
+// sendTo posts the encoded message to one webhook, retrying on 429 and
+// 5xx.
+func (n *Notifier) sendTo(ctx context.Context, webhookURL string, encoded []byte) error {
 	var lastErr error
 
 	for attempt := range notifyAttempts {
@@ -85,7 +125,7 @@ func (n *Notifier) Send(ctx context.Context, content string) error {
 			}
 		}
 
-		lastErr = n.post(ctx, encoded)
+		lastErr = n.post(ctx, webhookURL, encoded)
 		if lastErr == nil {
 			return nil
 		}
@@ -100,11 +140,11 @@ func (n *Notifier) Send(ctx context.Context, content string) error {
 
 // post sends one webhook request and reports whether it failed with a
 // retryable status.
-func (n *Notifier) post(ctx context.Context, encoded []byte) error {
+func (n *Notifier) post(ctx context.Context, webhookURL string, encoded []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, notifyRequestTimeout)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, n.webhookURL, bytes.NewReader(encoded))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(encoded))
 	if err != nil {
 		return fmt.Errorf("could not build the webhook request: %w", err)
 	}

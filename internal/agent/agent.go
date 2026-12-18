@@ -660,7 +660,7 @@ func (a *Agent) applyRuntimeSettingsLocked(ctx context.Context, state *persisted
 // applyLiveSettingsLocked switches to the settings of config that need
 // no game restart. It must be called with the lifecycle lock held.
 func (a *Agent) applyLiveSettingsLocked(ctx context.Context, config *Config) {
-	a.setNotifier(notify.New(config.DiscordWebhookURL, a.httpClient))
+	a.setNotifier(notify.New(config.notificationURLs(), a.httpClient))
 	a.setUploader(a.uploaderFor(ctx, config.Backup), a.backupInterval(config.Backup))
 }
 
@@ -1345,16 +1345,12 @@ func readRPCConfig(params rpcapi.Agent_configure_Params) (*Config, error) {
 	return config, nil
 }
 
-// readRPCCredentials reads the optional Discord webhook URL and the
-// download credentials into config.
+// readRPCCredentials reads the Discord webhook URLs and the download
+// credentials into config.
 func readRPCCredentials(rpcConfig rpcapi.Config, config *Config) error {
-	var err error
-
-	if rpcConfig.HasDiscordWebhookURL() {
-		config.DiscordWebhookURL, err = rpcConfig.DiscordWebhookURL()
-		if err != nil {
-			return fmt.Errorf("could not read the Discord webhook URL: %w", err)
-		}
+	err := readRPCDiscordWebhookURLs(rpcConfig, config)
+	if err != nil {
+		return err
 	}
 
 	if rpcConfig.HasDownloadUsername() {
@@ -1369,6 +1365,41 @@ func readRPCCredentials(rpcConfig rpcapi.Config, config *Config) error {
 		if err != nil {
 			return fmt.Errorf("could not read the download token: %w", err)
 		}
+	}
+
+	return nil
+}
+
+// readRPCDiscordWebhookURLs reads the legacy single Discord webhook URL
+// and the URL list into config.
+func readRPCDiscordWebhookURLs(rpcConfig rpcapi.Config, config *Config) error {
+	if rpcConfig.HasDiscordWebhookURL() {
+		webhookURL, err := rpcConfig.DiscordWebhookURL()
+		if err != nil {
+			return fmt.Errorf("could not read the Discord webhook URL: %w", err)
+		}
+
+		config.DiscordWebhookURL = webhookURL
+	}
+
+	if !rpcConfig.HasDiscordWebhookURLs() {
+		return nil
+	}
+
+	urls, err := rpcConfig.DiscordWebhookURLs()
+	if err != nil {
+		return fmt.Errorf("could not read the Discord webhook URLs: %w", err)
+	}
+
+	config.DiscordWebhookURLs = make([]string, 0, urls.Len())
+
+	for index := range urls.Len() {
+		webhookURL, err := urls.At(index)
+		if err != nil {
+			return fmt.Errorf("could not read a Discord webhook URL: %w", err)
+		}
+
+		config.DiscordWebhookURLs = append(config.DiscordWebhookURLs, webhookURL)
 	}
 
 	return nil

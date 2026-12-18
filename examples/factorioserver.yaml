@@ -21,9 +21,14 @@ spec:
       name: factorioserver-sample-config
       key: server-whitelist.json
   notification:
+    # Both fields are optional and can be used together. Every notification
+    # (player join/leave, suspend/resume) is posted to every selected URL.
     discordWebhookURL:
       name: factorioserver-sample-secrets
       key: discordWebhookURL
+    discordWebhookURLs:
+      - name: factorioserver-sample-secrets
+        key: discordWebhookURL2
   backup:
     endpointURL: https://s3.us-west-00.backblazeb2.com
     bucket: example-bucket

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -27,7 +28,12 @@ import (
 	koujouoanqounetv1 "github.com/ushitora-anqou/koujouo/api/v1"
 )
 
-const testBackupEndpointURL = "https://s3.us-west-00.backblazeb2.com"
+const (
+	testBackupEndpointURL = "https://s3.us-west-00.backblazeb2.com"
+	testConfigGameVersion = "2.1.24"
+	testWebhookURLOne     = "https://discord.example.com/webhook/one"
+	testWebhookURLTwo     = "https://discord.example.com/webhook/two"
+)
 
 // TestConfigHashChangesWithRetentionCount verifies that the retention
 // count takes part in the configuration hash: without it a changed
@@ -36,9 +42,9 @@ func TestConfigHashChangesWithRetentionCount(t *testing.T) {
 	t.Parallel()
 
 	base := agentConfig{
-		gameVersion:         "2.1.24",
+		gameVersion:         testConfigGameVersion,
 		files:               nil,
-		discordWebhookURL:   "",
+		discordWebhookURLs:  nil,
 		leaveTimeoutSeconds: 60,
 		backup: &backupSettings{
 			endpointURL:     testBackupEndpointURL,
@@ -91,9 +97,9 @@ func TestConfigHashChangesWithBackupInterval(t *testing.T) {
 	t.Parallel()
 
 	base := agentConfig{
-		gameVersion:         "2.1.24",
+		gameVersion:         testConfigGameVersion,
 		files:               nil,
-		discordWebhookURL:   "",
+		discordWebhookURLs:  nil,
 		leaveTimeoutSeconds: 60,
 		backup: &backupSettings{
 			endpointURL:     testBackupEndpointURL,
@@ -128,6 +134,95 @@ func TestConfigHashChangesWithBackupInterval(t *testing.T) {
 	}
 }
 
+// TestConfigHashChangesWithDiscordWebhookURLs verifies that the Discord
+// webhook URLs take part in the configuration hash: without them a
+// changed destination would never reach the agent.
+func TestConfigHashChangesWithDiscordWebhookURLs(t *testing.T) {
+	t.Parallel()
+
+	base := agentConfig{
+		gameVersion:         testConfigGameVersion,
+		files:               nil,
+		discordWebhookURLs:  []string{testWebhookURLOne},
+		leaveTimeoutSeconds: 60,
+		backup:              nil,
+		downloadUsername:    "",
+		downloadToken:       "",
+	}
+
+	baseHash, err := base.configHash()
+	if err != nil {
+		t.Fatalf("configHash() error = %v", err)
+	}
+
+	changed := base
+	changed.discordWebhookURLs = []string{testWebhookURLOne, testWebhookURLTwo}
+
+	changedHash, err := changed.configHash()
+	if err != nil {
+		t.Fatalf("configHash() error = %v", err)
+	}
+
+	if changedHash == baseHash {
+		t.Errorf("configHash() = %q for one and two webhook URLs, want a different value", changedHash)
+	}
+}
+
+// TestResolveDiscordWebhookURLsCombinesSingleAndList verifies the order
+// and normalization of the resolved webhook URLs.
+func TestResolveDiscordWebhookURLsCombinesSingleAndList(t *testing.T) {
+	t.Parallel()
+
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "webhooks", Namespace: "ns"},
+		Data: map[string][]byte{
+			"single": []byte(testWebhookURLOne),
+			"same":   []byte(testWebhookURLOne),
+			"second": []byte(testWebhookURLTwo),
+			"empty":  []byte(""),
+		},
+	}
+
+	scheme := runtime.NewScheme()
+
+	err := corev1.AddToScheme(scheme)
+	if err != nil {
+		t.Fatalf("could not register the core scheme: %v", err)
+	}
+
+	reconciler := &FactorioServerReconciler{
+		APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build(),
+	}
+	selector := func(key string) *corev1.SecretKeySelector {
+		return &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "webhooks"},
+			Key:                  key,
+		}
+	}
+	server := &koujouoanqounetv1.FactorioServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns"},
+		Spec: koujouoanqounetv1.FactorioServerSpec{
+			SavePersistentVolumeClaimName: "saves",
+			Notification: &koujouoanqounetv1.NotificationSpec{
+				DiscordWebhookURL: selector("single"),
+				DiscordWebhookURLs: []corev1.SecretKeySelector{
+					*selector("same"), *selector("second"), *selector("empty"),
+				},
+			},
+		},
+	}
+
+	urls, err := reconciler.resolveDiscordWebhookURLs(t.Context(), server)
+	if err != nil {
+		t.Fatalf("resolveDiscordWebhookURLs() error = %v", err)
+	}
+
+	want := []string{testWebhookURLOne, testWebhookURLTwo}
+	if !slices.Equal(urls, want) {
+		t.Errorf("resolveDiscordWebhookURLs() = %v, want %v", urls, want)
+	}
+}
+
 // TestAppendBackupDefaultsTheInterval verifies that a FactorioServer without
 // a backup interval gets the default of 5 minutes.
 func TestAppendBackupDefaultsTheInterval(t *testing.T) {
@@ -155,7 +250,7 @@ func TestAppendBackupDefaultsTheInterval(t *testing.T) {
 	config := &agentConfig{
 		gameVersion:         "",
 		files:               nil,
-		discordWebhookURL:   "",
+		discordWebhookURLs:  nil,
 		leaveTimeoutSeconds: defaultLeaveTimeoutSeconds,
 		backup:              nil,
 		downloadUsername:    "",
