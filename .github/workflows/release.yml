@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # go2nix builds its Nix plugin against the upstream Nix of nixpkgs
           # (2.34.9). Install that exact release so the plugin's ABI matches;
@@ -134,7 +134,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # go2nix builds its Nix plugin against the upstream Nix of nixpkgs
           # (2.34.9). Install that exact release so the plugin's ABI matches;
@@ -315,7 +315,7 @@ jobs:
           persist-credentials: true
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           # go2nix builds its Nix plugin against the upstream Nix of nixpkgs
           # (2.34.9). Install that exact release so the plugin's ABI matches;
